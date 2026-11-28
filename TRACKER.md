@@ -2,7 +2,7 @@
 
 Legend: `[x]` completed · `[~]` in progress · `[ ]` pending · `[-]` deferred (see Deferred section for reason)
 
-Last updated: 2026-11-28 (Phase 3 complete)
+Last updated: 2026-11-28 (Phase 4 complete)
 
 ---
 
@@ -78,15 +78,26 @@ Last updated: 2026-11-28 (Phase 3 complete)
 - [x] `scripts/phase3_demo.py` — live, 4 workers, results identical to local
 - [-] Ray token auth for remote clusters (local cluster auto-generates a token) — Phase 8
 - [-] Task memory requests / OOM split-retry — Phase 7
-- **Known (by design until Phase 4):** wide operators gather all rows into one task, so e.g. the demo aggregation is slower on Ray (3.6 s warm) than locally (0.6 s); two-phase aggregation and shuffles fix this.
+- **Known (by design until Phase 4):** wide operators gather all rows into one task, so e.g. the demo aggregation is slower on Ray (3.6 s warm) than locally (0.6 s); two-phase aggregation and shuffles fix this. → fixed in Phase 4 (0.33–0.44 s).
 
-## Phase 4 — Shuffles & distributed operators
-- [ ] Hash / range / broadcast exchanges, exchange elimination
-- [ ] Two-phase aggregation
-- [ ] Shuffle-hash & broadcast joins (all supported types)
-- [ ] Global sort, TopN, distinct
-- [ ] Window functions
-- [ ] Stats-based broadcast selection, auto shuffle partitions
+## Phase 4 — Shuffles & distributed operators ✅ (awaiting review)
+- [x] Partitioning primitives — hash (`struct(keys).hash(seed) % n`, optional common-type casts) and range (sampled boundaries; binary-search fast path, exact sort-based general path); order-preserving blocks — `execution/partitioning.py`
+- [x] Hash exchange fused into producer tasks (`num_returns = n + 1`): no extra hop; reducers get block *j* of every producer
+- [x] Two-phase aggregation — sum/count/len/null_count/min/max/any/all/first/last/mean/var/std (+ expressions over them), deduped partials, dtype-exact final cast; non-decomposable (median/n_unique/quantile) shuffle raw rows; global aggregates gather only partials — `physical/aggregation.py`
+- [x] Joins — broadcast small side when the join type allows (inner/left/semi/anti → right; inner/right → left; cross → smaller), else partitioned hash join with common key types (Int32↔Int64 etc.); all 7 join types
+- [x] Global sort — sampled range shuffle on the first key + local sort (globally ordered partitions); TopN local+global
+- [x] Distinct — hash shuffle on subset (keep first/last correct via order-preserving blocks); ordered distinct gathers
+- [x] Windows — hash shuffle on common `PARTITION BY` (rank/lag/cum/rolling/agg-over, frame-order windows); global/mixed windows gather; row-dependent filters likewise
+- [x] Exchange elimination — partitioning tracked through narrow ops and renames; aggregate→window/aggregate/distinct reuse; co-partitioned joins; one-sided reuse (shuffle only the other side)
+- [x] Size-based decisions — auto shuffle partitions (`ceil(bytes / target_partition_bytes)`, ≥ parallelism, ≤ max), broadcast threshold on estimated bytes
+- [x] Executor — partitions as block lists, per-call `num_returns`, sample → boundaries → range split, broadcast & partitioned join tasks
+- [x] Tests: **337 passing** — 85-case randomized shuffle corpus on Ray (21 patterns × 2 forced configs × 2 seeds, nulls/NaN/skew/cast keys, plan-strategy assertions), 22 physical-planner tests, two-phase vs single-phase equivalence, Phase 2/3 suites unchanged
+- [x] Benchmarks — `benchmarks/taxi_bench.py`, results in `benchmarks/RESULTS.md` (10.8 M trips: Ray ≈ local on this laptop; sort 7.3 s → 4.4 s after optimization)
+- [x] `scripts/phase4_demo.py` — live: two-phase agg, exchange-reusing join, partitioned window; Ray ≤ local, identical results
+- [-] Hypothesis-based property tests — still blocked by Application Control (`_native`); seeded randomized corpus used instead; revisit in Linux CI (Phase 9)
+- [-] Skew handling (salting / split heavy keys) — Phase 9 (heavy-hitter key tested for correctness only)
+- [-] Runtime-statistics planning (AQE-lite: gather tiny sorts, coalesce partitions) — Phase 9
+- [-] Cross-machine hash stability relies on one Polars build per cluster (single image in KubeRay) — documented
 
 ## Phase 5 — Iceberg writes (CoW) & snapshot management
 - [ ] Create table / CTAS, partition transforms (validated vs pyiceberg)
@@ -131,7 +142,7 @@ Last updated: 2026-11-28 (Phase 3 complete)
 | Non-REST catalogs | REST only for now; catalog layer abstracted | Post v1 |
 | Asof joins | Deferred (Q20) | Post v1 |
 | mypy | Blocked by Windows Application Control (`librt` DLL); replaced by `ty` | If policy changes / in Linux CI |
-| hypothesis (property tests) | Native `_native` module blocked by Application Control; removed from dev deps | Phase 4 (pure-Python pin or Linux CI) |
+| hypothesis (property tests) | Native `_native` module blocked by Application Control; seeded randomized corpus used instead | Phase 9 (Linux CI) |
 | Nested-field rename projection | Top-level field-id projection covers common evolution | On demand |
 | Polars-native Parquet reader path | pyarrow + zero-copy conversion is correct and fast enough now | Phase 7 |
 | Physical operator layer | Local engine compiles to one Polars plan; stages/exchanges arrive with Ray | Phase 3 |

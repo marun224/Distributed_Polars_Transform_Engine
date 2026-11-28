@@ -14,14 +14,17 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 import pyarrow as pa
 
 from polaray.config import S3Settings
+from polaray.execution.partitioning import OutputSpec, sample_keys, split
 from polaray.iceberg.reader import ReadContext, ReadMetrics, read_split
 from polaray.iceberg.splits import ScanSplit
 from polaray.observability.logging import get_logger, log_context
+from polaray.plan import expressions as ir
 from polaray.plan import logical as lp
 
 log = get_logger(__name__)
@@ -103,21 +106,29 @@ def _maybe_inject_fault(ctx: TaskContext) -> None:
 
 
 def _finish(
-    ctx: TaskContext, df: pl.DataFrame, rows_in: int, t0: float, read: ReadMetrics | None = None
-) -> tuple[pa.Table, TaskMetrics]:
-    table = to_arrow(df)
+    ctx: TaskContext,
+    df: pl.DataFrame,
+    rows_in: int,
+    t0: float,
+    out: OutputSpec | None,
+    read: ReadMetrics | None = None,
+) -> tuple[Any, ...]:
+    """Emit one block, or ``out.n`` blocks when the stage's output is shuffled."""
+    blocks = split(df, out) if out is not None else [df]
+    tables = [to_arrow(b) for b in blocks]
     m = TaskMetrics(
         stage_id=ctx.stage_id,
         task_index=ctx.task_index,
         rows_in=rows_in,
-        rows_out=table.num_rows,
-        bytes_out=table.nbytes,
+        rows_out=df.height,
+        bytes_out=sum(t.nbytes for t in tables),
         seconds=time.perf_counter() - t0,
         pid=os.getpid(),
         node_id=_node_id(),
         read=read,
+        extra={"blocks": float(len(tables))},
     )
-    return table, m
+    return (*tables, m)
 
 
 def _annotate(e: BaseException, ctx: TaskContext) -> None:
@@ -126,29 +137,36 @@ def _annotate(e: BaseException, ctx: TaskContext) -> None:
 
 # --------------------------------------------------------------------------- task bodies
 def run_scan(
-    ctx: TaskContext, read_ctx: ReadContext, split: ScanSplit, s3: S3Settings, ops: Ops
-) -> tuple[pa.Table, TaskMetrics]:
+    ctx: TaskContext,
+    read_ctx: ReadContext,
+    scan_split: ScanSplit,
+    s3: S3Settings,
+    ops: Ops,
+    out: OutputSpec | None = None,
+) -> tuple[Any, ...]:
     """Read one Iceberg split and apply the fused operator chain."""
     t0 = time.perf_counter()
     with log_context(query_id=ctx.query_id, stage_id=ctx.stage_id, task_id=ctx.task_index):
         try:
             _maybe_inject_fault(ctx)
-            df, read = read_split(read_ctx, split, s3)
+            df, read = read_split(read_ctx, scan_split, s3)
             rows_in = df.height
-            return _finish(ctx, apply_ops(df, ops), rows_in, t0, read)
+            return _finish(ctx, apply_ops(df, ops), rows_in, t0, out, read)
         except Exception as e:
             _annotate(e, ctx)
             raise
 
 
-def run_map(ctx: TaskContext, ops: Ops, *tables: pa.Table) -> tuple[pa.Table, TaskMetrics]:
+def run_map(
+    ctx: TaskContext, ops: Ops, out: OutputSpec | None, *tables: pa.Table
+) -> tuple[Any, ...]:
     """Concatenate the given input partitions and apply the fused operator chain."""
     t0 = time.perf_counter()
     with log_context(query_id=ctx.query_id, stage_id=ctx.stage_id, task_id=ctx.task_index):
         try:
             _maybe_inject_fault(ctx)
             df = from_arrow(tables, ctx.input_schemas[0])
-            return _finish(ctx, apply_ops(df, ops), df.height, t0)
+            return _finish(ctx, apply_ops(df, ops), df.height, t0, out)
         except Exception as e:
             _annotate(e, ctx)
             raise
@@ -159,8 +177,9 @@ def run_multi(
     template: lp.LogicalPlan,
     ops: Ops,
     counts: tuple[int, ...],
+    out: OutputSpec | None,
     *tables: pa.Table,
-) -> tuple[pa.Table, TaskMetrics]:
+) -> tuple[Any, ...]:
     """Multi-input operator (join / union) over gathered inputs, then the operator chain."""
     t0 = time.perf_counter()
     with log_context(query_id=ctx.query_id, stage_id=ctx.stage_id, task_id=ctx.task_index):
@@ -174,7 +193,13 @@ def run_multi(
                 inputs.append(df.lazy())
                 pos += n
             df_out = apply_ops(template.apply(inputs).collect(), ops)
-            return _finish(ctx, df_out, rows_in, t0)
+            return _finish(ctx, df_out, rows_in, t0, out)
         except Exception as e:
             _annotate(e, ctx)
             raise
+
+
+def run_sample(ctx: TaskContext, keys: tuple[ir.Expr, ...], k: int, *tables: pa.Table) -> pa.Table:
+    """Up to ``k`` sampled sort-key rows of one partition (for range boundaries)."""
+    df = from_arrow(tables, ctx.input_schemas[0])
+    return to_arrow(sample_keys(df, keys, k, seed=ctx.task_index))

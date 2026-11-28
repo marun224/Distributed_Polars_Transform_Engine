@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import polars as pl
 
@@ -21,6 +22,9 @@ from polaray.iceberg.scan import ScanResult, read_plan
 from polaray.iceberg.scan_planner import plan_scan
 from polaray.observability.logging import get_logger
 from polaray.plan import logical as lp
+
+if TYPE_CHECKING:
+    from polaray.physical.plan import PhysicalNode
 
 log = get_logger(__name__)
 
@@ -62,7 +66,7 @@ class ExecutionResult:
     seconds: float = 0.0
     engine: str = "local"
     stages: list[StageMetrics] = field(default_factory=list)
-    physical: object | None = None  # PhysicalNode for distributed runs
+    physical: PhysicalNode | None = None  # distributed runs only
 
     def profile(self) -> str:
         lines = [f"engine={self.engine} wall={self.seconds:.2f}s rows={self.frame.height:,}"]

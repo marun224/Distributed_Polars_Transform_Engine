@@ -1,6 +1,6 @@
 # Distributed Polars Transform Engine — Implementation Plan
 
-> Status: **v1.0 — decisions confirmed (§15)**. Phase 0 ✅ · Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ (awaiting review) · next: Phase 4.
+> Status: **v1.0 — decisions confirmed (§15)**. Phase 0 ✅ · Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ (awaiting review) · next: Phase 5.
 > Name: **`polaray`** (Polars + Ray), Apache-2.0. "Polaris" is deliberately avoided because Apache Polaris is itself an Iceberg catalog.
 
 ---

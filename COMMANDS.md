@@ -124,6 +124,25 @@ Python/package/test commands run inside the project venv (`.\.venv\Scripts\Activ
 | 81 | `uv run --no-sync python scripts/phase3_demo.py` | Phase 3 demo (4 workers, identical results, early-stop limit) |
 | 82 | `uv run --no-sync python -m ruff check/format src tests scripts` ; `... ty check ...` ; `... pytest -q -p no:cacheprovider` | Final checks — clean, **240 passed** |
 | 83 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 3 commit |
+| 84 | `git push origin main` | Push Phase 3 (`6789cd3..42c156d`) to GitHub (user approved) |
+
+## 2026-11-28 — Phase 4: shuffles & distributed operators
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 85 | `uv run --no-sync python -c "<polars agg dtype / std edge / hash stability checks>"` (×2 processes) | Confirm two-phase dtype consistency and cross-process hash determinism |
+| 86 | `uv run --no-sync python <scratchpad>/part_smoke.py` | Hash/range partitioning correctness (all direction/null combos) |
+| 87 | `uv run --no-sync python <scratchpad>/agg_smoke.py` | Two-phase aggregation == single-phase (iterated: partial dedupe) |
+| 88 | `.venv/Scripts/python.exe -m ruff format/check src` ; `... -m ty check src --output-format concise` | Lint / type-check (iterated) |
+| 89 | `uv run --no-sync python -m pytest tests/distributed -q -p no:cacheprovider` | Distributed suite on shuffles (1st: Ray `.options()` re-wrap bug; fixed) |
+| 90 | `uv run --no-sync python -m pytest tests/unit -q --tb=line -p no:cacheprovider` | Unit suite after planner rewrite |
+| 91 | `uv run --no-sync python -m pytest tests/unit/test_physical_planner.py -q -p no:cacheprovider` | Rewritten physical planner tests |
+| 92 | `uv run --no-sync python -m pytest tests/distributed/test_shuffles.py -q -p no:cacheprovider` | Randomized shuffle corpus (85 cases) |
+| 93 | `uv run --no-sync python benchmarks/taxi_bench.py --months 1/3 --repeat 2 --cpus 4` | Taxi benchmarks (4 runs; results consolidated in `benchmarks/RESULTS.md`) |
+| 94 | `uv run --no-sync python <scratchpad>/range_fast.py` ; `<scratchpad>/q6_profile.py` | Verify fast range bucketing; profile global sort stages |
+| 95 | `uv run --no-sync python scripts/phase4_demo.py` | Phase 4 demo (iterated: tie-breakers, rename/one-sided exchange reuse) |
+| 96 | `uv run --no-sync python -m ruff check/format src tests scripts benchmarks` ; `... ty check ...` ; `... pytest -q -p no:cacheprovider` | Final checks — clean, **337 passed** |
+| 97 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 4 commit |
 
 ### Re-run checks
 ```powershell
@@ -134,4 +153,6 @@ uv run python scripts/smoke_ray.py
 uv run python scripts/phase1_demo.py
 uv run python scripts/phase2_demo.py
 uv run python scripts/phase3_demo.py
+uv run python scripts/phase4_demo.py
+uv run python benchmarks/taxi_bench.py --months 1
 ```

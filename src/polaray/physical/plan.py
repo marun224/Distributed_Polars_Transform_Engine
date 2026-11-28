@@ -1,21 +1,28 @@
-"""Physical plan: partitioned stages of fused per-partition operators.
+"""Physical plan: partitioned stages of fused per-partition operators, joined by exchanges.
 
-A physical node produces a list of partitions (Arrow tables in the Ray object store). Narrow
-logical operators are *fused* into the producing stage as an operator chain (``ops``) that one
-task applies to one partition with a single Polars lazy pipeline.
+A node produces partitions; each partition is a list of Arrow blocks in the Ray object store
+(one block for narrow stages, one block *per producer* after a shuffle). Narrow logical
+operators are fused into the producing stage as ``ops`` — one task applies them to one
+partition as a single Polars lazy pipeline.
 
-Node kinds (Phase 3):
+Stages
+------
+* :class:`IcebergScanStage` — one task per scan split.
+* :class:`MemoryScanStage` — an in-memory frame cut into chunks.
+* :class:`MapStage` — ``ops`` per input partition (``gather=True``: everything into one task).
+* :class:`MultiInputStage` — multi-input operator on gathered inputs (small/fallback).
+* :class:`UnionStage` — concatenates partition lists.
 
-* :class:`IcebergScanStage` — one task per scan split; reads and then applies ``ops``.
-* :class:`MemoryScanStage` — an in-memory frame cut into ``num_partitions`` chunks.
-* :class:`MapStage` — ``ops`` applied per input partition (gather=True: all input partitions
-  are concatenated into one task first — the Phase 3 stand-in for shuffles).
-* :class:`MultiInputStage` — a multi-input operator (join, non-vertical union) on gathered
-  inputs, followed by ``ops``.
-* :class:`UnionStage` — concatenates partition lists (no data movement).
+Exchanges (Phase 4)
+-------------------
+* :class:`ShuffleStage` — hash repartitioning; *fused into the producer's tasks* (each producer
+  task emits ``n`` blocks), so it costs no extra task hop.
+* :class:`RangeShuffleStage` — sample → boundaries → range repartitioning (global sort).
+* :class:`BroadcastJoinStage` — small side replicated to every partition of the large side.
+* :class:`PartitionedJoinStage` — co-partitioned inputs joined partition by partition.
 
-Phase 4 adds hash/range/broadcast exchanges so aggregations, joins, sorts and windows run
-partitioned instead of gathered.
+``partitioning`` records hash-partitioning key columns of a stage's output, enabling exchange
+elimination (e.g. a join or window on the keys an aggregation already shuffled by).
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ from typing import TYPE_CHECKING
 
 import polars as pl
 
+from polaray.execution.partitioning import HashSpec, RangeSpec
 from polaray.plan import logical as lp
 
 if TYPE_CHECKING:
@@ -46,6 +54,14 @@ class PhysicalNode:
     def schema(self) -> pl.Schema:
         raise NotImplementedError
 
+    @property
+    def estimated_bytes(self) -> int:
+        return sum(c.estimated_bytes for c in self.children())
+
+    @property
+    def partitioning(self) -> tuple[str, ...] | None:
+        return None
+
     def describe(self) -> str:
         raise NotImplementedError
 
@@ -53,9 +69,13 @@ class PhysicalNode:
         lines: list[str] = []
 
         def rec(node: PhysicalNode, prefix: str, child_prefix: str) -> None:
-            lines.append(prefix + node.describe())
-            ops = getattr(node, "ops", ())
-            for op in ops:
+            part = (
+                f" hash-partitioned by [{', '.join(node.partitioning)}]"
+                if node.partitioning
+                else ""
+            )
+            lines.append(prefix + node.describe() + part)
+            for op in getattr(node, "ops", ()):
                 lines.append(child_prefix + "   · " + op.describe())
             kids = node.children()
             for i, k in enumerate(kids):
@@ -74,11 +94,13 @@ def _ops_schema(input_schema: pl.Schema, ops: Ops) -> pl.Schema:
     return ops[-1].schema if ops else input_schema
 
 
+# =========================================================================== sources
 @dataclass(eq=False)
 class IcebergScanStage(PhysicalNode):
     scan: ScanPlan
     ops: Ops = ()
-    limit: int | None = None  # rows the consumer needs; enables early stop
+    limit: int | None = None
+    keys: tuple[str, ...] | None = None
 
     @property
     def num_partitions(self) -> int:
@@ -88,12 +110,17 @@ class IcebergScanStage(PhysicalNode):
     def schema(self) -> pl.Schema:
         return _ops_schema(self.scan.output_schema, self.ops)
 
+    @property
+    def estimated_bytes(self) -> int:
+        return self.scan.report.estimated_read_bytes
+
     def describe(self) -> str:
         r = self.scan.report
         lim = f" limit={self.limit}" if self.limit is not None else ""
         return (
             f"IcebergScanStage {self.scan.table} partitions={self.num_partitions} "
-            f"files={r.files_selected}/{r.data_files_total} columns=[{', '.join(self.scan.output_columns)}]{lim}"
+            f"files={r.files_selected}/{r.data_files_total} "
+            f"columns=[{', '.join(self.scan.output_columns)}]{lim}"
         )
 
 
@@ -102,6 +129,7 @@ class MemoryScanStage(PhysicalNode):
     frame: pl.DataFrame
     partitions: int
     ops: Ops = ()
+    keys: tuple[str, ...] | None = None
 
     @property
     def num_partitions(self) -> int:
@@ -111,15 +139,21 @@ class MemoryScanStage(PhysicalNode):
     def schema(self) -> pl.Schema:
         return _ops_schema(self.frame.schema, self.ops)
 
+    @property
+    def estimated_bytes(self) -> int:
+        return int(self.frame.estimated_size())
+
     def describe(self) -> str:
         return f"MemoryScanStage rows={self.frame.height} partitions={self.partitions}"
 
 
+# =========================================================================== per-partition
 @dataclass(eq=False)
 class MapStage(PhysicalNode):
     input: PhysicalNode
     ops: Ops
     gather: bool = False
+    keys: tuple[str, ...] | None = None
 
     def children(self) -> tuple[PhysicalNode, ...]:
         return (self.input,)
@@ -132,6 +166,10 @@ class MapStage(PhysicalNode):
     def schema(self) -> pl.Schema:
         return _ops_schema(self.input.schema, self.ops)
 
+    @property
+    def partitioning(self) -> tuple[str, ...] | None:
+        return None if self.gather else self.keys
+
     def describe(self) -> str:
         mode = "gather → 1 partition" if self.gather else f"partitions={self.num_partitions}"
         return f"MapStage {mode}"
@@ -139,7 +177,7 @@ class MapStage(PhysicalNode):
 
 @dataclass(eq=False)
 class MultiInputStage(PhysicalNode):
-    template: lp.LogicalPlan  # e.g. Join with Placeholder children
+    template: lp.LogicalPlan
     inputs: tuple[PhysicalNode, ...]
     ops: Ops = ()
 
@@ -176,3 +214,112 @@ class UnionStage(PhysicalNode):
 
     def describe(self) -> str:
         return f"UnionStage partitions={self.num_partitions}"
+
+
+# =========================================================================== exchanges
+@dataclass(eq=False)
+class ShuffleStage(PhysicalNode):
+    input: PhysicalNode
+    spec: HashSpec
+
+    def children(self) -> tuple[PhysicalNode, ...]:
+        return (self.input,)
+
+    @property
+    def num_partitions(self) -> int:
+        return self.spec.n
+
+    @property
+    def schema(self) -> pl.Schema:
+        return self.input.schema
+
+    @property
+    def partitioning(self) -> tuple[str, ...] | None:
+        names = [getattr(k, "name", None) for k in self.spec.keys]
+        if all(isinstance(n, str) for n in names) and not any(self.spec.casts):
+            return tuple(n for n in names if isinstance(n, str))
+        return None
+
+    def describe(self) -> str:
+        return f"ShuffleStage {self.spec.describe()}"
+
+
+@dataclass(eq=False)
+class RangeShuffleStage(PhysicalNode):
+    input: PhysicalNode
+    spec: RangeSpec
+
+    def children(self) -> tuple[PhysicalNode, ...]:
+        return (self.input,)
+
+    @property
+    def num_partitions(self) -> int:
+        return self.spec.n
+
+    @property
+    def schema(self) -> pl.Schema:
+        return self.input.schema
+
+    def describe(self) -> str:
+        return f"RangeShuffleStage {self.spec.describe()} (sampled boundaries)"
+
+
+@dataclass(eq=False)
+class BroadcastJoinStage(PhysicalNode):
+    template: lp.LogicalPlan
+    probe: PhysicalNode
+    build: PhysicalNode
+    build_is_left: bool
+    ops: Ops = ()
+
+    def children(self) -> tuple[PhysicalNode, ...]:
+        return (self.probe, self.build)
+
+    @property
+    def num_partitions(self) -> int:
+        return self.probe.num_partitions
+
+    @property
+    def schema(self) -> pl.Schema:
+        return _ops_schema(self.template.schema, self.ops)
+
+    @property
+    def estimated_bytes(self) -> int:
+        return self.probe.estimated_bytes + self.build.estimated_bytes
+
+    def describe(self) -> str:
+        side = "left" if self.build_is_left else "right"
+        return f"BroadcastJoinStage (broadcast {side}) partitions={self.num_partitions}: {self.template.describe()}"
+
+
+@dataclass(eq=False)
+class PartitionedJoinStage(PhysicalNode):
+    template: lp.LogicalPlan
+    left: PhysicalNode
+    right: PhysicalNode
+    ops: Ops = ()
+
+    def children(self) -> tuple[PhysicalNode, ...]:
+        return (self.left, self.right)
+
+    @property
+    def num_partitions(self) -> int:
+        return self.left.num_partitions
+
+    @property
+    def schema(self) -> pl.Schema:
+        return _ops_schema(self.template.schema, self.ops)
+
+    def describe(self) -> str:
+        return f"PartitionedJoinStage partitions={self.num_partitions}: {self.template.describe()}"
+
+
+#: stages that run tasks and can therefore take fused ops and fused shuffle output
+TaskStage = (
+    IcebergScanStage
+    | MemoryScanStage
+    | MapStage
+    | MultiInputStage
+    | BroadcastJoinStage
+    | PartitionedJoinStage
+)

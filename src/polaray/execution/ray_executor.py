@@ -1,13 +1,14 @@
 """Distributed executor on Ray.
 
 Turns the optimized logical plan into a physical stage tree and submits one Ray task per
-partition. Partitions stay in the object store between stages; only the final partitions are
-fetched to the driver.
+partition. A *partition* is a list of Arrow blocks in the object store: one block for narrow
+stages, one block per producer task after a shuffle (producers emit ``n`` blocks each via
+``num_returns``). Only the final partitions are fetched to the driver.
 
 Fault tolerance
 ---------------
 * worker crashes / lost objects → Ray re-executes the task (``max_retries``; lineage rebuilds
-  lost partitions);
+  lost blocks, including shuffle blocks);
 * transient I/O errors (``OSError`` family incl. S3/network, timeouts) → retried the same way;
 * everything else (bad expression, type error, …) fails fast as :class:`ExecutionError` with
   the stage/task annotated, and all outstanding tasks of the query are cancelled.
@@ -20,6 +21,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
 import polars as pl
@@ -28,6 +30,7 @@ from polaray.config import PolarayConfig
 from polaray.errors import ExecutionError
 from polaray.execution import tasks
 from polaray.execution.local import ExecutionResult, StageMetrics
+from polaray.execution.partitioning import OutputSpec, RangeSpec, boundaries_from_samples
 from polaray.execution.ray_runtime import cluster_cpus, ensure_ray
 from polaray.iceberg.reader import ReadMetrics
 from polaray.iceberg.scan import ScanResult
@@ -39,6 +42,10 @@ from polaray.plan import logical as lp
 log = get_logger(__name__)
 
 RETRYABLE: list[type[BaseException]] = [OSError, ConnectionError, TimeoutError]
+SAMPLES_PER_PARTITION = 256
+
+Ref = Any
+Partition = list[Ref]
 
 
 class RayExecutor:
@@ -48,6 +55,7 @@ class RayExecutor:
         self.config = config
         self._owns_ray = False
         self._remote: dict[str, Any] = {}
+        self._opts: dict[str, Any] = {}
 
     # ------------------------------------------------------------------ lifecycle
     def _ensure(self) -> None:
@@ -56,16 +64,16 @@ class RayExecutor:
         if not self._remote:
             import ray
 
-            opts = {
+            self._opts = {
                 "num_cpus": self.config.execution.task_cpus,
                 "max_retries": self.config.execution.max_task_retries,
                 "retry_exceptions": RETRYABLE,
-                "num_returns": 2,
             }
             self._remote = {
-                "scan": ray.remote(tasks.run_scan).options(**opts),
-                "map": ray.remote(tasks.run_map).options(**opts),
-                "multi": ray.remote(tasks.run_multi).options(**opts),
+                "scan": ray.remote(tasks.run_scan),
+                "map": ray.remote(tasks.run_map),
+                "multi": ray.remote(tasks.run_multi),
+                "sample": ray.remote(tasks.run_sample),
             }
 
     def shutdown(self) -> None:
@@ -91,9 +99,10 @@ class RayExecutor:
         run = _Run(self, physical)
         with log_context(query_id=run.query_id):
             log.info("query_started", stages=_count_stages(physical))
-            refs = run.submit(physical)
-            run.guard_collect_size(refs)
-            frame = tasks.from_arrow(tuple(run.get(refs)), physical.schema)
+            parts = run.partitions(physical)
+            blocks = [b for p in parts for b in p]
+            run.guard_collect_size(blocks)
+            frame = tasks.from_arrow(tuple(run.get(blocks)), physical.schema)
             result = ExecutionResult(
                 frame=frame,
                 plan=plan,
@@ -110,14 +119,12 @@ class RayExecutor:
         """Yield result partitions one at a time (driver holds one partition at a time)."""
         physical = self.plan(plan)
         run = _Run(self, physical)
-        refs = run.submit(physical)
-        for ref in refs:
-            (table,) = run.get([ref])
-            yield tasks.from_arrow((table,), physical.schema)
+        for part in run.partitions(physical):
+            yield tasks.from_arrow(tuple(run.get(part)), physical.schema)
 
 
 def _count_stages(node: pp.PhysicalNode) -> int:
-    own = 0 if isinstance(node, pp.UnionStage) else 1
+    own = 0 if isinstance(node, (pp.UnionStage, pp.ShuffleStage)) else 1
     return own + sum(_count_stages(c) for c in node.children())
 
 
@@ -131,16 +138,17 @@ class _Run:
         self.query_id = uuid.uuid4().hex[:12]
         self._next_stage = 0
         self.stage_desc: dict[int, str] = {}
-        self.metric_refs: dict[int, list[Any]] = defaultdict(list)
-        self.data_refs: list[Any] = []
-        self.metric_of: dict[int, Any] = {}  # id(data ref) → its metrics ref
+        self.metric_refs: dict[int, list[Ref]] = defaultdict(list)
+        self.data_refs: list[Ref] = []
+        self.metric_of: dict[int, Ref] = {}  # id(data block) → producer's metrics ref
         self.scan_stages: list[tuple[int, pp.IcebergScanStage]] = []
 
     # ------------------------------------------------------------------ helpers
-    def _stage(self, node: pp.PhysicalNode) -> int:
+    def _stage(self, node: pp.PhysicalNode, out: OutputSpec | None) -> int:
         sid = self._next_stage
         self._next_stage += 1
-        self.stage_desc[sid] = node.describe()
+        suffix = f" ⇒ {out.describe()}" if out is not None else ""
+        self.stage_desc[sid] = node.describe() + suffix
         return sid
 
     def _ctx(self, sid: int, idx: int, schemas: tuple[pl.Schema, ...]) -> tasks.TaskContext:
@@ -152,95 +160,171 @@ class _Run:
             fault_injection=self.cfg.execution.fault_injection,
         )
 
-    def _track(self, sid: int, pair: Any) -> Any:
-        data, metrics = pair
+    def _call(self, kind: str, sid: int, out: OutputSpec | None, *args: Any) -> list[Ref]:
+        """Submit one task; returns its data block refs (1, or ``out.n`` when shuffling)."""
+        n = out.n if out is not None else 1
+        refs = self.ex._remote[kind].options(**self.ex._opts, num_returns=n + 1).remote(*args)
+        data, metrics = list(refs[:-1]), refs[-1]
         self.metric_refs[sid].append(metrics)
-        self.data_refs.append(data)
-        self.metric_of[id(data)] = metrics
+        self.data_refs.extend(data)
+        for d in data:
+            self.metric_of[id(d)] = metrics
         return data
 
-    # ------------------------------------------------------------------ submission
-    def submit(self, node: pp.PhysicalNode) -> list[Any]:
+    @staticmethod
+    def _regroup(outputs: list[list[Ref]], out: OutputSpec | None) -> list[Partition]:
+        if out is None:
+            return [list(o) for o in outputs]
+        return [[o[j] for o in outputs] for j in range(out.n)]
+
+    # ------------------------------------------------------------------ partitions
+    def partitions(self, node: pp.PhysicalNode) -> list[Partition]:
+        match node:
+            case pp.UnionStage():
+                return [p for c in node.inputs for p in self.partitions(c)]
+            case pp.ShuffleStage():
+                return self._regroup(self._outputs(node.input, node.spec), node.spec)
+            case pp.RangeShuffleStage():
+                return self._range_shuffle(node)
+        return self._regroup(self._outputs(node, None), None)
+
+    def _outputs(self, node: pp.PhysicalNode, out: OutputSpec | None) -> list[list[Ref]]:
+        """Run ``node``'s tasks; each task's blocks (split by ``out`` when given)."""
         import ray
 
         match node:
-            case pp.IcebergScanStage():
-                return self._submit_scan(node)
-            case pp.MemoryScanStage():
-                sid = self._stage(node)
-                chunks = _chunks(node.frame, node.partitions)
-                fn = self.ex._remote["map"]
+            case pp.UnionStage():
+                return [o for c in node.inputs for o in self._outputs(c, out)]
+            case pp.ShuffleStage() | pp.RangeShuffleStage():  # re-split: extra hop (rare)
+                parts = self.partitions(node)
+                sid = self._stage(node, out)
+                schema = (node.schema,)
                 return [
-                    self._track(
-                        sid,
-                        fn.remote(
-                            self._ctx(sid, i, (node.frame.schema,)),
-                            node.ops,
-                            ray.put(tasks.to_arrow(chunk)),
-                        ),
-                    )
-                    for i, chunk in enumerate(chunks)
+                    self._call("map", sid, out, self._ctx(sid, i, schema), (), out, *p)
+                    for i, p in enumerate(parts)
                 ]
+            case pp.IcebergScanStage():
+                return self._scan(node, out)
+            case pp.MemoryScanStage():
+                sid = self._stage(node, out)
+                schema = (node.frame.schema,)
+                return [
+                    self._call(
+                        "map", sid, out, self._ctx(sid, i, schema), node.ops, out,
+                        ray.put(tasks.to_arrow(chunk)),
+                    )
+                    for i, chunk in enumerate(_chunks(node.frame, node.partitions))
+                ]  # fmt: skip
             case pp.MapStage():
-                inputs = self.submit(node.input)
-                sid = self._stage(node)
-                fn = self.ex._remote["map"]
+                parts = self.partitions(node.input)
+                sid = self._stage(node, out)
                 schema = (node.input.schema,)
                 if node.gather:
+                    flat = [b for p in parts for b in p]
                     return [
-                        self._track(sid, fn.remote(self._ctx(sid, 0, schema), node.ops, *inputs))
+                        self._call("map", sid, out, self._ctx(sid, 0, schema), node.ops, out, *flat)
                     ]
                 return [
-                    self._track(sid, fn.remote(self._ctx(sid, i, schema), node.ops, ref))
-                    for i, ref in enumerate(inputs)
+                    self._call("map", sid, out, self._ctx(sid, i, schema), node.ops, out, *p)
+                    for i, p in enumerate(parts)
                 ]
             case pp.MultiInputStage():
-                lists = [self.submit(i) for i in node.inputs]
-                sid = self._stage(node)
-                flat = [r for refs in lists for r in refs]
+                lists = [[b for p in self.partitions(i) for b in p] for i in node.inputs]
+                sid = self._stage(node, out)
                 ctx = self._ctx(sid, 0, tuple(i.schema for i in node.inputs))
-                counts = tuple(len(r) for r in lists)
-                fn = self.ex._remote["multi"]
-                return [self._track(sid, fn.remote(ctx, node.template, node.ops, counts, *flat))]
-            case pp.UnionStage():
-                return [r for i in node.inputs for r in self.submit(i)]
+                counts = tuple(len(x) for x in lists)
+                flat = [b for x in lists for b in x]
+                return [
+                    self._call("multi", sid, out, ctx, node.template, node.ops, counts, out, *flat)
+                ]
+            case pp.BroadcastJoinStage():
+                probe = self.partitions(node.probe)
+                build = [b for p in self.partitions(node.build) for b in p]
+                sid = self._stage(node, out)
+                schemas = (
+                    (node.build.schema, node.probe.schema)
+                    if node.build_is_left
+                    else (node.probe.schema, node.build.schema)
+                )
+                outputs = []
+                for i, p in enumerate(probe):
+                    if node.build_is_left:
+                        counts, blocks = (len(build), len(p)), [*build, *p]
+                    else:
+                        counts, blocks = (len(p), len(build)), [*p, *build]
+                    outputs.append(
+                        self._call(
+                            "multi", sid, out, self._ctx(sid, i, schemas), node.template,
+                            node.ops, counts, out, *blocks,
+                        )
+                    )  # fmt: skip
+                return outputs
+            case pp.PartitionedJoinStage():
+                left, right = self.partitions(node.left), self.partitions(node.right)
+                if len(left) != len(right):  # pragma: no cover - planner invariant
+                    raise ExecutionError("co-partitioned join inputs differ in partition count")
+                sid = self._stage(node, out)
+                schemas = (node.left.schema, node.right.schema)
+                return [
+                    self._call(
+                        "multi", sid, out, self._ctx(sid, j, schemas), node.template, node.ops,
+                        (len(lp_), len(rp)), out, *lp_, *rp,
+                    )
+                    for j, (lp_, rp) in enumerate(zip(left, right, strict=True))
+                ]  # fmt: skip
         raise TypeError(f"unknown physical node {type(node).__name__}")  # pragma: no cover
 
-    def _submit_scan(self, node: pp.IcebergScanStage) -> list[Any]:
+    def _scan(self, node: pp.IcebergScanStage, out: OutputSpec | None) -> list[list[Ref]]:
         import ray
 
-        sid = self._stage(node)
+        sid = self._stage(node, out)
         self.scan_stages.append((sid, node))
         splits = node.scan.splits
         if not splits:  # empty table / everything pruned: one empty partition
             empty = tasks.apply_ops(pl.DataFrame(schema=node.scan.output_schema), node.ops)
-            return [ray.put(tasks.to_arrow(empty))]
+            n = out.n if out is not None else 1
+            return [[ray.put(tasks.to_arrow(empty)) for _ in range(n)]]
         read_ctx = node.scan.read_context()
-        fn = self.ex._remote["scan"]
         s3 = self.cfg.s3
         schema = (node.scan.output_schema,)
 
-        def launch(i: int) -> Any:
-            return self._track(
-                sid, fn.remote(self._ctx(sid, i, schema), read_ctx, splits[i], s3, node.ops)
+        def launch(i: int) -> list[Ref]:
+            return self._call(
+                "scan", sid, out, self._ctx(sid, i, schema), read_ctx, splits[i], s3, node.ops, out
             )
 
-        if node.limit is None:
+        if node.limit is None or out is not None:
             return [launch(i) for i in range(len(splits))]
         # Limit-aware waves: stop launching once enough rows were produced.
-        refs: list[Any] = []
-        rows, wave = 0, self.ex.parallelism
-        i = 0
+        outputs: list[list[Ref]] = []
+        rows, wave, i = 0, self.ex.parallelism, 0
         while i < len(splits) and rows < node.limit:
             batch = [launch(j) for j in range(i, min(i + wave, len(splits)))]
             metrics = self.get(self.metric_refs[sid][-len(batch) :])
             rows += sum(m.rows_out for m in metrics)
-            refs.extend(batch)
+            outputs.extend(batch)
             i += len(batch)
-        return refs
+        return outputs
+
+    def _range_shuffle(self, node: pp.RangeShuffleStage) -> list[Partition]:
+        parts = self.partitions(node.input)
+        schema = (node.input.schema,)
+        sample_fn = self.ex._remote["sample"].options(**self.ex._opts, num_returns=1)
+        sample_refs = [
+            sample_fn.remote(self._ctx(-1, i, schema), node.spec.keys, SAMPLES_PER_PARTITION, *p)
+            for i, p in enumerate(parts)
+        ]
+        samples = tasks.from_arrow(tuple(self.get(sample_refs)), pl.Schema())
+        spec: RangeSpec = replace(node.spec, boundaries=boundaries_from_samples(samples, node.spec))
+        sid = self._stage(node, spec)
+        outputs = [
+            self._call("map", sid, spec, self._ctx(sid, i, schema), (), spec, *p)
+            for i, p in enumerate(parts)
+        ]
+        return self._regroup(outputs, spec)
 
     # ------------------------------------------------------------------ retrieval
-    def get(self, refs: list[Any]) -> list[Any]:
+    def get(self, refs: list[Ref]) -> list[Any]:
         import ray
         from ray.exceptions import RayError, RayTaskError
 
@@ -265,11 +349,11 @@ class _Run:
             with contextlib.suppress(Exception):  # already finished / not cancellable
                 ray.cancel(ref, force=False)
 
-    def guard_collect_size(self, final_refs: list[Any]) -> None:
+    def guard_collect_size(self, final_blocks: list[Ref]) -> None:
         """Refuse to pull more than ``max_collect_bytes`` onto the driver."""
         limit = self.cfg.execution.max_collect_bytes
-        metric_refs = [self.metric_of[id(r)] for r in final_refs if id(r) in self.metric_of]
-        total = sum(m.bytes_out for m in self.get(metric_refs))
+        producers = {id(m): m for b in final_blocks if (m := self.metric_of.get(id(b))) is not None}
+        total = sum(m.bytes_out for m in self.get(list(producers.values())))
         if total > limit:
             raise ExecutionError(
                 f"result is {total / 1024**2:,.0f} MiB, above max_collect_bytes "

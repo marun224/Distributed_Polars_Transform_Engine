@@ -86,6 +86,15 @@ class RaySettings(BaseModel):
 
 
 class ExecutionSettings(BaseModel):
+    #: "local" = in-process Polars (reference engine); "ray" = distributed on Ray
+    engine: Literal["local", "ray"] = "local"
+    #: CPUs reserved per Ray task (also POLARS_MAX_THREADS inside workers)
+    task_cpus: int = Field(default=1, ge=1)
+    #: partitions for in-memory sources on Ray (None → cluster CPU count)
+    default_partitions: int | None = Field(default=None, ge=1)
+    #: TESTING ONLY: "crash:<dir>" / "oserror:<dir>" makes the first task of the first stage
+    #: fail once (marker file in <dir>) to exercise retries
+    fault_injection: str | None = None
     target_split_bytes: int = 128 * MiB
     open_file_cost_bytes: int = 4 * MiB
     target_partition_bytes: int = 256 * MiB

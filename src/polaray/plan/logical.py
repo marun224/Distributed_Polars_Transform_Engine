@@ -120,6 +120,8 @@ def _key(v: Any) -> Any:
         return tuple(_key(x) for x in v)
     if isinstance(v, (pl.DataFrame, IcebergSource)):
         return ("obj", id(v))
+    if isinstance(v, pl.Schema):
+        return tuple((n, repr(t)) for n, t in v.items())
     return v
 
 
@@ -400,6 +402,33 @@ class Union(LogicalPlan):
 
     def describe(self) -> str:
         return f"Union how={self.how} inputs={len(self.inputs)}"
+
+
+@dataclass(frozen=True, eq=False)
+class Placeholder(LogicalPlan):
+    """Stand-in leaf for "the partition(s) this operator receives" inside shipped operators.
+
+    Physical planning replaces an operator's input subtree with a ``Placeholder`` carrying only
+    the input schema, so tasks receive small, picklable operator templates — never the whole
+    plan or the pyiceberg ``Table``.
+    """
+
+    input_schema: pl.Schema
+
+    @cached_property
+    def schema(self) -> pl.Schema:
+        return self.input_schema
+
+    def describe(self) -> str:
+        return f"<input {len(self.input_schema)} cols>"
+
+
+def as_template(node: LogicalPlan) -> LogicalPlan:
+    """``node`` with each child replaced by a :class:`Placeholder` of the child's schema."""
+    kids = node.children()
+    if not kids:
+        return node
+    return node.with_children([Placeholder(k.schema) for k in kids])
 
 
 def _sort_keys(by: Sequence[ir.Expr], descending: Sequence[bool]) -> builtins.str:

@@ -2,7 +2,7 @@
 
 Legend: `[x]` completed · `[~]` in progress · `[ ]` pending · `[-]` deferred (see Deferred section for reason)
 
-Last updated: 2026-11-28 (Phase 2 complete)
+Last updated: 2026-11-28 (Phase 3 complete)
 
 ---
 
@@ -63,13 +63,22 @@ Last updated: 2026-11-28 (Phase 2 complete)
 - [-] Mixed ASC/DESC keys in a window `order_by`; list/explode functions; pivot/unpivot; raw `pl.Expr` escape hatch
 - [-] Row-group-level early stop for `LIMIT` (currently per file slice) — Phase 7
 
-## Phase 3 — Distributed execution on Ray (narrow ops)
-- [ ] Physical planner, partitioning model, stage DAG
-- [ ] Ray executor (scan/filter/project/limit), operator fusion, collect/to_arrow/iter_batches
-- [ ] Task resource sizing, POLARS_MAX_THREADS, retries, cancellation
-- [ ] Session Ray modes (local / address / client), Ray token auth handling
-- [ ] Basic profiling + structured logging ids
-- [ ] Differential + fault-injection tests
+## Phase 3 — Distributed execution on Ray (narrow ops) ✅ (awaiting review)
+- [x] Physical plan model — IcebergScanStage / MemoryScanStage / MapStage (per-partition or gather) / MultiInputStage / UnionStage; `explain(physical=True)` — `physical/plan.py`
+- [x] Physical planner — narrow ops fused into the producing stage (scan → filter → project = one task per split); Limit/TopN local per partition + global; vertical union = partition concat; wide ops gather (Phase 4 replaces with shuffles); size-based partitioning of in-memory frames — `physical/planner.py`
+- [x] Operator templates: inputs replaced by `Placeholder(schema)` → small picklable tasks (never the pyiceberg Table) — `plan/logical.py`
+- [x] Task bodies (scan / map / multi-input) returning `(Arrow table, TaskMetrics)`; Arrow through the object store, zero-copy Polars on both ends — `execution/tasks.py`
+- [x] Ray executor — stage submission, limit-aware waves (early stop), `max_collect_bytes` guard, `iter_batches`, per-stage metrics & `profile()` — `execution/ray_executor.py`
+- [x] Fault tolerance — Ray retries for worker crashes + transient `OSError`/timeouts; user errors fail fast as `ExecutionError` annotated with query/stage/task; outstanding tasks cancelled
+- [x] Resources — `task_cpus` per task, `POLARS_MAX_THREADS` via runtime env
+- [x] Ray modes — local cluster / `address="auto"` / `ray://` client (`execution/ray_runtime.py`); session owns & shuts down only Ray it started
+- [x] Engine selection — `execution.engine` config, per-call `engine="local"|"ray"`; `Session` context manager / `close()`
+- [x] Structured logs with `query_id` / `stage_id` / `task_id`
+- [x] Tests: **240 passing** — Phase 2 differential corpus re-run on Ray vs local (25 queries), physical-planner unit tests, Iceberg-on-Ray, limit early stop, crash + transient fault injection, fail-fast errors, collect guard, iter_batches; live taxi tests on Ray (≥4 tasks per scan stage)
+- [x] `scripts/phase3_demo.py` — live, 4 workers, results identical to local
+- [-] Ray token auth for remote clusters (local cluster auto-generates a token) — Phase 8
+- [-] Task memory requests / OOM split-retry — Phase 7
+- **Known (by design until Phase 4):** wide operators gather all rows into one task, so e.g. the demo aggregation is slower on Ray (3.6 s warm) than locally (0.6 s); two-phase aggregation and shuffles fix this.
 
 ## Phase 4 — Shuffles & distributed operators
 - [ ] Hash / range / broadcast exchanges, exchange elimination

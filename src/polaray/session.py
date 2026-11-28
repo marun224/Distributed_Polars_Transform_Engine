@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any, Literal
 
 import polars as pl
 import pyarrow as pa
@@ -19,6 +20,10 @@ from polaray.plan import logical as lp
 
 if TYPE_CHECKING:
     from pyiceberg.catalog import Catalog
+
+    from polaray.execution.ray_executor import RayExecutor
+
+Engine = Literal["local", "ray"]
 
 log = get_logger(__name__)
 
@@ -40,7 +45,8 @@ class Session:
     ) -> None:
         self.config = config or PolarayConfig()
         self._catalog = catalog
-        self._executor = LocalExecutor(self.config)
+        self._local = LocalExecutor(self.config)
+        self._ray: RayExecutor | None = None
         if configure_logs:
             obs = self.config.observability
             configure_logging(obs.log_level, obs.log_format)
@@ -104,12 +110,58 @@ class Session:
     def optimize(self, plan: lp.LogicalPlan) -> lp.LogicalPlan:
         return optimize(plan).plan
 
-    def execute(self, plan: lp.LogicalPlan, *, optimize: bool = True) -> ExecutionResult:
-        physical = self.optimize(plan) if optimize else plan
-        return self._executor.execute(physical)
+    @property
+    def engine(self) -> Engine:
+        return self.config.execution.engine
+
+    def _executor(self, engine: Engine | None) -> LocalExecutor | RayExecutor:
+        chosen = engine or self.engine
+        if chosen == "local":
+            return self._local
+        if chosen == "ray":
+            if self._ray is None:
+                from polaray.execution.ray_executor import RayExecutor
+
+                self._ray = RayExecutor(self.config)
+            return self._ray
+        raise PlanningError(f"unknown engine {chosen!r} (expected 'local' or 'ray')")
+
+    def execute(
+        self, plan: lp.LogicalPlan, *, optimize: bool = True, engine: Engine | None = None
+    ) -> ExecutionResult:
+        logical = self.optimize(plan) if optimize else plan
+        return self._executor(engine).execute(logical)
+
+    def iter_batches(
+        self, plan: lp.LogicalPlan, *, engine: Engine | None = None
+    ) -> Iterator[pl.DataFrame]:
+        """Stream the result partition by partition (bounded driver memory on Ray)."""
+        logical = self.optimize(plan)
+        executor = self._executor(engine)
+        if isinstance(executor, LocalExecutor):
+            yield executor.execute(logical).frame
+            return
+        yield from executor.iter_batches(logical)
+
+    def close(self) -> None:
+        """Shut down Ray if this session started it."""
+        if self._ray is not None:
+            self._ray.shutdown()
+            self._ray = None
+
+    def __enter__(self) -> Session:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def explain(
-        self, plan: lp.LogicalPlan, *, optimized: bool = True, iceberg: bool = False
+        self,
+        plan: lp.LogicalPlan,
+        *,
+        optimized: bool = True,
+        iceberg: bool = False,
+        physical: bool = False,
     ) -> str:
         sections: list[str] = []
         if optimized:
@@ -123,6 +175,13 @@ class Session:
             target = plan
         if iceberg:
             sections.append(self._iceberg_reports(target))
+        if physical:
+            ray_ex = self._executor("ray")
+            assert not isinstance(ray_ex, LocalExecutor)
+            phys = ray_ex.plan(target)
+            sections.append(
+                f"== Physical Plan (Ray, parallelism {ray_ex.parallelism}) ==\n" + phys.explain()
+            )
         return "\n\n".join(sections)
 
     def _iceberg_reports(self, plan: lp.LogicalPlan) -> str:

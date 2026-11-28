@@ -7,7 +7,7 @@ against the current schema as they are added, so mistakes surface where they are
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import polars as pl
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from polaray.session import Session
 
 IntoExpr = str | ir.Expr
+Engine = Literal["local", "ray"]
 
 
 class DistFrame:
@@ -215,28 +216,37 @@ class DistFrame:
         return concat([self, *others], how=how)
 
     # ------------------------------------------------------------------ execution
-    def explain(self, *, optimized: bool = True, iceberg: bool = False) -> str:
-        """Logical plan (optimized by default); ``iceberg=True`` adds scan planning reports."""
-        return self._session.explain(self._plan, optimized=optimized, iceberg=iceberg)
+    def explain(
+        self, *, optimized: bool = True, iceberg: bool = False, physical: bool = False
+    ) -> str:
+        """Logical plan (optimized by default); ``iceberg=True`` adds scan planning reports,
+        ``physical=True`` the distributed stage plan (starts Ray if needed)."""
+        return self._session.explain(
+            self._plan, optimized=optimized, iceberg=iceberg, physical=physical
+        )
 
-    def execute(self, *, optimize: bool = True) -> ExecutionResult:
-        """Run the plan and return the frame plus execution details (scan reports, timing)."""
-        return self._session.execute(self._plan, optimize=optimize)
+    def execute(self, *, optimize: bool = True, engine: Engine | None = None) -> ExecutionResult:
+        """Run the plan; returns the frame plus details (scan reports, stage metrics, timing)."""
+        return self._session.execute(self._plan, optimize=optimize, engine=engine)
 
-    def collect(self, *, optimize: bool = True) -> pl.DataFrame:
-        return self.execute(optimize=optimize).frame
+    def collect(self, *, optimize: bool = True, engine: Engine | None = None) -> pl.DataFrame:
+        return self.execute(optimize=optimize, engine=engine).frame
 
-    def to_polars(self) -> pl.DataFrame:
-        return self.collect()
+    def to_polars(self, *, engine: Engine | None = None) -> pl.DataFrame:
+        return self.collect(engine=engine)
 
-    def to_arrow(self) -> pa.Table:
-        return self.collect().to_arrow()
+    def to_arrow(self, *, engine: Engine | None = None) -> pa.Table:
+        return self.collect(engine=engine).to_arrow()
 
-    def count(self) -> int:
+    def iter_batches(self, *, engine: Engine | None = None) -> Iterator[pl.DataFrame]:
+        """Stream result partitions without materializing the whole result on the driver."""
+        return self._session.iter_batches(self._plan, engine=engine)
+
+    def count(self, *, engine: Engine | None = None) -> int:
         """Number of rows (runs a ``COUNT(*)`` query)."""
         from polaray.api.functions import len as count_rows
 
-        return int(self.select(count_rows()).collect().item())
+        return int(self.select(count_rows()).collect(engine=engine).item())
 
 
 class GroupBy:

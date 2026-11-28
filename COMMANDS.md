@@ -110,6 +110,20 @@ Python/package/test commands run inside the project venv (`.\.venv\Scripts\Activ
 | 72 | `uv run --no-sync python scripts/phase2_demo.py` | Phase 2 demo (Git Bash run hit a console-encoding error; PowerShell run OK) |
 | 73 | `uv run --no-sync python -m ruff check src tests scripts --fix` ; `... ruff format ...` ; `... ty check src tests scripts` ; `... pytest -q` | Final checks — clean, **193 passed** |
 | 74 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 2 commit |
+| 75 | `git push origin main` | Push Phase 2 (`6e17fac..6789cd3`) to GitHub (user approved) |
+
+## 2026-11-28 — Phase 3: distributed execution on Ray
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 76 | `.venv/Scripts/python.exe -m ruff format/check src` ; `... -m ty check src --output-format concise` | Lint / type-check new physical + execution modules (iterated) |
+| 77 | `uv run --no-sync python <scratchpad>/ray_smoke2.py` | First Ray run: `raylet.exe` first-launch block by Application Control; retry OK, results = local |
+| 78 | `uv run --no-sync python -m pytest tests/unit/test_physical_planner.py -q` | Physical planner unit tests (no Ray) |
+| 79 | `uv run --no-sync python -m pytest tests/distributed -q -p no:cacheprovider` | Distributed suite on a local 4-CPU Ray cluster (iterated) |
+| 80 | `uv run --no-sync python -m pytest tests/integration/test_ray_nyc.py -q -p no:cacheprovider` | Live taxi tests on Ray |
+| 81 | `uv run --no-sync python scripts/phase3_demo.py` | Phase 3 demo (4 workers, identical results, early-stop limit) |
+| 82 | `uv run --no-sync python -m ruff check/format src tests scripts` ; `... ty check ...` ; `... pytest -q -p no:cacheprovider` | Final checks — clean, **240 passed** |
+| 83 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 3 commit |
 
 ### Re-run checks
 ```powershell
@@ -119,4 +133,5 @@ uv run python scripts/smoke_connectivity.py
 uv run python scripts/smoke_ray.py
 uv run python scripts/phase1_demo.py
 uv run python scripts/phase2_demo.py
+uv run python scripts/phase3_demo.py
 ```

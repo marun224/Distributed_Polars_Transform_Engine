@@ -17,3 +17,12 @@ class SnapshotNotFoundError(PolarayError, LookupError):
 
 class PlanningError(PolarayError):
     """Scan or query planning failed (invalid columns, incompatible predicate, …)."""
+
+
+class ExecutionError(PolarayError):
+    """A task failed during distributed execution (after retries, or a non-retryable error)."""
+
+    def __init__(self, message: str, *, stage: int | None = None, task: int | None = None) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.task = task

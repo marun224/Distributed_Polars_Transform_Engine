@@ -26,11 +26,48 @@ log = get_logger(__name__)
 
 
 @dataclass(slots=True)
+class StageMetrics:
+    """Per-stage summary of a distributed run."""
+
+    stage_id: int
+    description: str
+    tasks: int = 0
+    rows_in: int = 0
+    rows_out: int = 0
+    bytes_out: int = 0
+    task_seconds_total: float = 0.0
+    task_seconds_max: float = 0.0
+    workers: int = 0
+
+    def render(self) -> str:
+        skew = (
+            self.task_seconds_max / (self.task_seconds_total / self.tasks)
+            if self.tasks and self.task_seconds_total
+            else 0.0
+        )
+        return (
+            f"stage {self.stage_id}: {self.description} | tasks={self.tasks} "
+            f"workers={self.workers} rows {self.rows_in:,}→{self.rows_out:,} "
+            f"out={self.bytes_out / 1024 / 1024:,.1f} MiB "
+            f"task-time sum={self.task_seconds_total:.2f}s max={self.task_seconds_max:.2f}s "
+            f"skew={skew:.1f}x"
+        )
+
+
+@dataclass(slots=True)
 class ExecutionResult:
     frame: pl.DataFrame
     plan: lp.LogicalPlan
     scans: list[ScanResult] = field(default_factory=list)
     seconds: float = 0.0
+    engine: str = "local"
+    stages: list[StageMetrics] = field(default_factory=list)
+    physical: object | None = None  # PhysicalNode for distributed runs
+
+    def profile(self) -> str:
+        lines = [f"engine={self.engine} wall={self.seconds:.2f}s rows={self.frame.height:,}"]
+        lines += [s.render() for s in self.stages]
+        return "\n".join(lines)
 
 
 class LocalExecutor:

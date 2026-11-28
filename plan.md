@@ -1,6 +1,6 @@
 # Distributed Polars Transform Engine — Implementation Plan
 
-> Status: **v1.0 — decisions confirmed (§15)**. Phase 0 ✅ · Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ (awaiting review) · next: Phase 5.
+> Status: **v1.0 — decisions confirmed (§15)**. Phase 0 ✅ · Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ · Phase 5 ✅ (awaiting review) · next: Phase 6.
 > Name: **`polaray`** (Polars + Ray), Apache-2.0. "Polaris" is deliberately avoided because Apache Polaris is itself an Iceberg catalog.
 
 ---
@@ -501,6 +501,8 @@ P0 → P1 → P2 → P3 → P4 ─┬→ P5 ─┬→ P6
 | More Application Control blocks (Phase 1): SQLAlchemy Cython modules and hypothesis `_native` (persistent); `pyroaring` (first load only). | SQLAlchemy built from source as pure Python (`[tool.uv] no-binary-package` + `DISABLE_SQLALCHEMY_CEXT=1`); hypothesis removed until Phase 4. |
 | pyiceberg `PyArrowFileIO` mangles Windows `file:///C:/…` URIs (local warehouses only). | Local test catalog uses `FsspecFileIO`; polaray's reader resolves local URIs via `pyarrow.fs.FileSystem.from_uri`. S3 unaffected. |
 | Iceberg vs Polars NaN semantics (Polars orders NaN above all numbers). | Row-group pruner never prunes `>`, `>=`, `!=` on floats; the full predicate is re-applied unless the partition proves it. |
+| The local REST catalog (iceberg-rest 1.6 reference image) rejects `remove-snapshots` updates with more than one id. | `expire_snapshots` commits one snapshot id per commit (works on every REST server). |
+| Exact partition transforms (bucket/truncate/time) need `pyiceberg-core` (Rust) on workers. | Runtime dependency via `pyiceberg[pyarrow,pyiceberg-core]`; first-load Application Control block observed once locally. |
 | Ray 2.60 enables token auth by default (token in `~/.ray/auth_token`). | Handle in session/KubeRay config (Phase 3/8). |
 
 ## 13. Definition of "production-grade" for v1

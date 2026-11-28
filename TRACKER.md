@@ -2,7 +2,7 @@
 
 Legend: `[x]` completed · `[~]` in progress · `[ ]` pending · `[-]` deferred (see Deferred section for reason)
 
-Last updated: 2026-11-28 (Phase 4 complete)
+Last updated: 2026-11-28 (Phase 5 complete)
 
 ---
 
@@ -99,13 +99,22 @@ Last updated: 2026-11-28 (Phase 4 complete)
 - [-] Runtime-statistics planning (AQE-lite: gather tiny sorts, coalesce partitions) — Phase 9
 - [-] Cross-machine hash stability relies on one Polars build per cluster (single image in KubeRay) — documented
 
-## Phase 5 — Iceberg writes (CoW) & snapshot management
-- [ ] Create table / CTAS, partition transforms (validated vs pyiceberg)
-- [ ] Distributed Parquet writer + DataFile stats
-- [ ] append / overwrite (full, dynamic, by-filter)
-- [ ] CoW delete / update / merge
-- [ ] Commit protocol (single writer: retry + cleanup)
-- [ ] Snapshot mgmt: time travel, tags/branches, rollback, expire, orphan cleanup, compaction
+## Phase 5 — Iceberg writes (CoW) & snapshot management ✅ (awaiting review)
+- [x] DDL — `create_table` from Polars schema (v2, zstd), partition builders `identity/bucket/truncate/year/month/day/hour`, sort orders, required columns, `create_namespace`, `drop_table(purge)`, `table_exists` — `iceberg/ddl.py`
+- [x] Partition transforms with exact Iceberg semantics via pyiceberg's own (pyiceberg-core) transforms — **pyiceberg-core moved to runtime deps** (`pyiceberg[pyarrow,pyiceberg-core]`)
+- [x] Distributed writer — schema alignment & validation, partition split, sort order, bin-packed files, pyiceberg Parquet writer (field ids + column metrics), deterministic retry-safe file names — `iceberg/writer.py`; write tasks on Ray with hash distribution by exact partition keys (one file per partition value per task)
+- [x] Commit protocol — one snapshot per operation (fast-append / overwrite), retry with backoff on `CommitFailedException`, `ConcurrentModificationError` when replaced files changed, cleanup of written files on failure, snapshot summary (`polaray.operation`, query id, engine) — `iceberg/commit.py`
+- [x] Writes — append (incl. to branches), full overwrite, overwrite-by-filter, dynamic partition overwrite, CTAS via `DistFrame.write_iceberg(mode=…)`
+- [x] CoW DML — affected-file planning with strict evaluation (files fully matched by partition/metrics dropped without reading), rewrite jobs on Ray/thread pool, unchanged files left alone, NULL-safe predicates; `delete`, `update` (rows may move partitions), `merge` (matched update/update_all/delete with conditions, not-matched insert/insert_all with condition, duplicate-source-key check, key-based target pruning) — `iceberg/dml.py`, `api/table.py`
+- [x] Snapshot management — time travel (id/timestamp/ref), tags, branches, rollback, rollback-to-timestamp, set-current, snapshots/history/refs frames — `iceberg/maintenance.py`
+- [x] Maintenance — `expire_snapshots(older_than, retain_last)` keeping refs (one id per commit for REST-server compatibility), `remove_orphan_files` (reachable-set diff, safety window, dry run), `compact` (bin-pack small files per partition)
+- [x] Tests: **361 passing** — 21 write/DML unit tests (each op vs Polars, retries, concurrent modification + cleanup, refs, expiry, orphans, compaction), Ray writes (partition-grouped files, DML parity, write survives worker crash), live MinIO lifecycle in `polaray_test` (temp table, purged)
+- [x] `scripts/phase5_demo.py` — live on Ray: CTAS (192 files = 24 h × 8 buckets), hour-aligned delete without reading, CoW delete/update/merge, tag, compaction, expiry, orphan scan
+- [-] Multi-writer serializable conflict validation (only replaced-file liveness is checked) — single writer by decision (Q16)
+- [-] Overwrite-by-filter does not validate that new rows satisfy the filter (Spark `replaceWhere` does)
+- [-] MERGE source is collected on the driver and broadcast to rewrite tasks — fine for change sets, not for huge sources
+- [-] Schema evolution / partition evolution API (pyiceberg supports it directly: `table.update_schema()` / `update_spec()`) — wrapper deferred
+- [-] Compaction commits as `overwrite` (pyiceberg has no public `replace` producer); tagged via `polaray.operation=compact`
 
 ## Phase 6 — SQL layer (Spark SQL dialect)
 - [ ] Parser/qualifier with catalog schema provider

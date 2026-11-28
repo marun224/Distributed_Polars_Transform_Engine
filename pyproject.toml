@@ -16,7 +16,7 @@ dependencies = [
     "polars>=2.2",
     "pyarrow>=26.0",
     "ray[default]>=2.60",
-    "pyiceberg[pyarrow]>=0.12",
+    "pyiceberg[pyarrow,pyiceberg-core]>=0.12",
     "sqlglot>=30.0",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
@@ -42,7 +42,6 @@ dev = [
     "pre-commit>=4.0",
     "ty>=0.0.112",
     "sqlalchemy>=2.0",
-    "pyiceberg-core>=0.11.0",
 ]
 notebook = [
     "ipykernel>=6.29",

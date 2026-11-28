@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import polars as pl
@@ -21,7 +21,9 @@ from polaray.plan import logical as lp
 if TYPE_CHECKING:
     from pyiceberg.catalog import Catalog
 
+    from polaray.api.table import IcebergTable
     from polaray.execution.ray_executor import RayExecutor
+    from polaray.iceberg.ddl import PartitionArg, SortArg
 
 Engine = Literal["local", "ray"]
 
@@ -72,6 +74,59 @@ class Session:
 
     def list_tables(self, namespace: str) -> list[str]:
         return [".".join(t) for t in self.catalog.list_tables(namespace)]
+
+    def table_exists(self, identifier: str) -> bool:
+        return bool(self.catalog.table_exists(identifier))
+
+    def create_namespace(self, namespace: str, *, exists_ok: bool = True) -> None:
+        from pyiceberg.exceptions import NamespaceAlreadyExistsError
+
+        try:
+            self.catalog.create_namespace(namespace)
+        except NamespaceAlreadyExistsError:
+            if not exists_ok:
+                raise
+
+    def create_table(
+        self,
+        identifier: str,
+        schema: pl.Schema | pl.DataFrame | DistFrame,
+        *,
+        partition_by: Sequence[PartitionArg] | None = None,
+        sort_by: Sequence[SortArg] | None = None,
+        properties: dict[str, str] | None = None,
+        required: set[str] | None = None,
+        exists_ok: bool = False,
+    ) -> IcebergTable:
+        """Create an Iceberg v2 table from a Polars schema (or a frame's schema)."""
+        from polaray.iceberg.ddl import create_table
+
+        if exists_ok and self.table_exists(identifier):
+            return self.iceberg_table(identifier)
+        pl_schema = schema if isinstance(schema, pl.Schema) else schema.schema
+        create_table(
+            self.catalog,
+            identifier,
+            pl_schema,
+            partition_by=partition_by,
+            sort_by=sort_by,
+            properties=properties,
+            required=required,
+        )
+        return self.iceberg_table(identifier)
+
+    def drop_table(self, identifier: str, *, purge: bool = False) -> None:
+        """Drop a table (``purge=True`` also asks the catalog to delete its files)."""
+        if purge:
+            self.catalog.purge_table(identifier)
+        else:
+            self.catalog.drop_table(identifier)
+
+    def iceberg_table(self, identifier: str, *, engine: Engine | None = None) -> IcebergTable:
+        """Handle for writes, copy-on-write DML, snapshots and maintenance."""
+        from polaray.api.table import IcebergTable
+
+        return IcebergTable(self, identifier, engine=engine)
 
     # ------------------------------------------------------------------ sources
     def table(

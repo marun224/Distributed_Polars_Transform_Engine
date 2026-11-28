@@ -11,19 +11,26 @@ both against this engine.
 
 from __future__ import annotations
 
+import os
 import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
 from polaray.config import PolarayConfig
 from polaray.iceberg.scan import ScanResult, read_plan
 from polaray.iceberg.scan_planner import plan_scan
+from polaray.iceberg.writer import WriteSpec, write_frame
 from polaray.observability.logging import get_logger
+from polaray.plan import expressions as ir
 from polaray.plan import logical as lp
 
 if TYPE_CHECKING:
+    from pyiceberg.manifest import DataFile
+
     from polaray.physical.plan import PhysicalNode
 
 log = get_logger(__name__)
@@ -118,3 +125,20 @@ class LocalExecutor:
         )
         scans.append(ScanResult(frame, plan, metrics, time.perf_counter() - t0))
         return frame
+
+    # ------------------------------------------------------------------ writes / jobs
+    def write(
+        self,
+        plan: lp.LogicalPlan,
+        spec: WriteSpec,
+        distribution: tuple[ir.Expr, ...] | None = None,
+    ) -> list[DataFile]:
+        """Execute ``plan`` and write the result as Iceberg data files (single task)."""
+        return write_frame(self.execute(plan).frame, spec, 0)
+
+    def run_jobs(self, fn: Callable[[Any], Any], jobs: Sequence[Any]) -> list[Any]:
+        if not jobs:
+            return []
+        workers = max(1, min(len(jobs), self.max_workers or os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(fn, jobs))

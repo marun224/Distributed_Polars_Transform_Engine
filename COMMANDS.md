@@ -143,6 +143,26 @@ Python/package/test commands run inside the project venv (`.\.venv\Scripts\Activ
 | 95 | `uv run --no-sync python scripts/phase4_demo.py` | Phase 4 demo (iterated: tie-breakers, rename/one-sided exchange reuse) |
 | 96 | `uv run --no-sync python -m ruff check/format src tests scripts benchmarks` ; `... ty check ...` ; `... pytest -q -p no:cacheprovider` | Final checks — clean, **337 passed** |
 | 97 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 4 commit |
+| 98 | `git push origin main` | Push Phase 4 (`42c156d..403e440`) to GitHub (user approved) |
+
+## 2026-11-28 — Phase 5: Iceberg writes (CoW) & snapshot management
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 99 | `grep` / `sed` over `.venv/Lib/site-packages/pyiceberg/{io/pyarrow.py,table/update/snapshot.py,table/__init__.py,expressions/visitors.py,...}` (bash) | Study pyiceberg 0.12 writer, snapshot producers, maintenance, strict evaluation |
+| 100 | `uv run --no-sync python <scratchpad>/datafile_probe.py` | DataFile pickling/equality, FileIO class, `inspect` API |
+| 101 | `uv remove --dev pyiceberg-core` ; `uv add "pyiceberg[pyarrow,pyiceberg-core]>=0.12"` | Exact partition transforms needed on workers → runtime dependency |
+| 102 | `uv run --no-sync python <scratchpad>/writer_smoke.py` | Writer end-to-end (1st: pyiceberg_core first-load block; then OK) |
+| 103 | `uv run --no-sync python -c "import pyiceberg_core"` (×3) | Confirm the first-load block cleared |
+| 104 | `uv run --no-sync python <scratchpad>/dml_smoke.py local` ; `... ray` | Full write/DML/maintenance walk-through on both engines (iterated: spec_id quirk, test data) |
+| 105 | `.venv/Scripts/python.exe -m ruff format/check src` ; `... -m ty check src --output-format concise` | Lint / type-check (iterated) |
+| 106 | `uv run --no-sync python -m pytest tests/unit/test_writes.py -q -p no:cacheprovider` | Write/DML unit tests (iterated: MERGE insert binding fix) |
+| 107 | `uv run --no-sync python -m pytest tests/distributed/test_writes_ray.py -q -p no:cacheprovider` | Ray write tests |
+| 108 | `uv run --no-sync python -m pytest tests/integration/test_writes_live.py -q -p no:cacheprovider` | Live MinIO lifecycle (iterated: REST server single-id expiry limit) |
+| 109 | `uv run --no-sync python -c "... s.list_tables('polaray_test')"` | Confirm no leftover test tables |
+| 110 | `uv run --no-sync python scripts/phase5_demo.py --engine ray` | Phase 5 demo (iterated: distribution keys → 192 files instead of 731) |
+| 111 | `uv run --no-sync python -m ruff check/format src tests scripts benchmarks` ; `... ty check ...` ; `... pytest -q -p no:cacheprovider` | Final checks — clean, **361 passed** |
+| 112 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 5 commit |
 
 ### Re-run checks
 ```powershell
@@ -154,5 +174,6 @@ uv run python scripts/phase1_demo.py
 uv run python scripts/phase2_demo.py
 uv run python scripts/phase3_demo.py
 uv run python scripts/phase4_demo.py
+uv run python scripts/phase5_demo.py --engine ray
 uv run python benchmarks/taxi_bench.py --months 1
 ```

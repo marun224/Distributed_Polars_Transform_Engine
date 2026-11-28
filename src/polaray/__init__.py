@@ -43,6 +43,7 @@ from polaray.api.functions import (
     sum_horizontal,
     var,
 )
+from polaray.api.table import IcebergTable, MergeBuilder, WriteResult
 from polaray.config import PolarayConfig, load_config
 from polaray.errors import (
     PlanningError,
@@ -50,6 +51,8 @@ from polaray.errors import (
     SnapshotNotFoundError,
     UnsupportedMergeOnReadError,
 )
+from polaray.iceberg.commit import ConcurrentModificationError
+from polaray.iceberg.ddl import bucket, day, hour, identity, month, truncate, year
 from polaray.plan.expressions import ColumnNotFoundError, Expr, col, lit, when
 from polaray.session import Session
 
@@ -60,25 +63,33 @@ except PackageNotFoundError:  # pragma: no cover - running from a source tree wi
 
 __all__ = [
     "ColumnNotFoundError",
+    "ConcurrentModificationError",
     "DistFrame",
     "Expr",
     "GroupBy",
+    "IcebergTable",
+    "MergeBuilder",
     "PlanningError",
     "PolarayConfig",
     "PolarayError",
     "Session",
     "SnapshotNotFoundError",
     "UnsupportedMergeOnReadError",
+    "WriteResult",
     "__version__",
     "all",
+    "bucket",
     "coalesce",
     "col",
     "cols",
     "concat",
     "concat_str",
     "count",
+    "day",
     "exclude",
     "first",
+    "hour",
+    "identity",
     "last",
     "len",
     "lit",
@@ -89,11 +100,14 @@ __all__ = [
     "median",
     "min",
     "min_horizontal",
+    "month",
     "n_unique",
     "row_number",
     "std",
     "sum",
     "sum_horizontal",
+    "truncate",
     "var",
     "when",
+    "year",
 ]

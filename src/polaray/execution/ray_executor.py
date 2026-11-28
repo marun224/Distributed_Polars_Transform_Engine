@@ -20,9 +20,9 @@ import contextlib
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -30,14 +30,19 @@ from polaray.config import PolarayConfig
 from polaray.errors import ExecutionError
 from polaray.execution import tasks
 from polaray.execution.local import ExecutionResult, StageMetrics
-from polaray.execution.partitioning import OutputSpec, RangeSpec, boundaries_from_samples
+from polaray.execution.partitioning import HashSpec, OutputSpec, RangeSpec, boundaries_from_samples
 from polaray.execution.ray_runtime import cluster_cpus, ensure_ray
 from polaray.iceberg.reader import ReadMetrics
 from polaray.iceberg.scan import ScanResult
+from polaray.iceberg.writer import WriteSpec
 from polaray.observability.logging import get_logger, log_context
 from polaray.physical import plan as pp
 from polaray.physical.planner import plan_physical
+from polaray.plan import expressions as ir
 from polaray.plan import logical as lp
+
+if TYPE_CHECKING:
+    from pyiceberg.manifest import DataFile
 
 log = get_logger(__name__)
 
@@ -74,6 +79,8 @@ class RayExecutor:
                 "map": ray.remote(tasks.run_map),
                 "multi": ray.remote(tasks.run_multi),
                 "sample": ray.remote(tasks.run_sample),
+                "write": ray.remote(tasks.run_write),
+                "job": ray.remote(tasks.run_job),
             }
 
     def shutdown(self) -> None:
@@ -114,6 +121,44 @@ class RayExecutor:
             )
             log.info("query_finished", rows=frame.height, seconds=round(result.seconds, 3))
         return result
+
+    def write(
+        self,
+        plan: lp.LogicalPlan,
+        spec: WriteSpec,
+        distribution: tuple[ir.Expr, ...] | None = None,
+    ) -> list[DataFile]:
+        """Execute ``plan`` and write each result partition as Iceberg data files.
+
+        With ``distribution`` keys (partition transforms), rows are hash-distributed first so each
+        partition value is written by one task — few, large files instead of many small ones.
+        """
+        physical = self.plan(plan)
+        if distribution and physical.num_partitions > 1:
+            physical = pp.ShuffleStage(physical, HashSpec(distribution, physical.num_partitions))
+        run = _Run(self, physical)
+        with log_context(query_id=run.query_id):
+            parts = run.partitions(physical)
+            sid = run._stage(physical, None)
+            run.stage_desc[sid] = f"IcebergWrite partitions={len(parts)}"
+            fn = self._remote["write"].options(**self._opts, num_returns=1)
+            refs = [
+                fn.remote(run._ctx(sid, i, (physical.schema,)), spec, *p)
+                for i, p in enumerate(parts)
+            ]
+            run.data_refs.extend(refs)
+            return [f for files in run.get(refs) for f in files]
+
+    def run_jobs(self, fn: Callable[[Any], Any], jobs: Sequence[Any]) -> list[Any]:
+        """Run self-contained jobs as Ray tasks (same retry policy as query tasks)."""
+        if not jobs:
+            return []
+        self._ensure()
+        remote = self._remote["job"].options(**self._opts, num_returns=1)
+        run = _Run(self, pp.UnionStage(()))
+        refs = [remote.remote(fn, job) for job in jobs]
+        run.data_refs.extend(refs)
+        return run.get(refs)
 
     def iter_batches(self, plan: lp.LogicalPlan) -> Iterator[pl.DataFrame]:
         """Yield result partitions one at a time (driver holds one partition at a time)."""

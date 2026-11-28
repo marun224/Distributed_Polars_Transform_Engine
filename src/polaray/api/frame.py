@@ -18,7 +18,9 @@ from polaray.plan import expressions as ir
 from polaray.plan import logical as lp
 
 if TYPE_CHECKING:
+    from polaray.api.table import WriteResult
     from polaray.execution.local import ExecutionResult
+    from polaray.iceberg.ddl import PartitionArg, SortArg
     from polaray.session import Session
 
 IntoExpr = str | ir.Expr
@@ -241,6 +243,42 @@ class DistFrame:
     def iter_batches(self, *, engine: Engine | None = None) -> Iterator[pl.DataFrame]:
         """Stream result partitions without materializing the whole result on the driver."""
         return self._session.iter_batches(self._plan, engine=engine)
+
+    def write_iceberg(
+        self,
+        identifier: str,
+        *,
+        mode: Literal["append", "overwrite", "overwrite_partitions", "error_if_exists"] = "append",
+        where: ir.Expr | None = None,
+        partition_by: Sequence[PartitionArg] | None = None,
+        sort_by: Sequence[SortArg] | None = None,
+        properties: dict[str, str] | None = None,
+        create: bool = True,
+        branch: str | None = None,
+    ) -> WriteResult:
+        """Write this frame to an Iceberg table (created from the frame's schema if missing).
+
+        ``mode``: ``append`` · ``overwrite`` (all rows, or rows matching ``where``) ·
+        ``overwrite_partitions`` (dynamic) · ``error_if_exists`` (CTAS that refuses to replace).
+        """
+        s = self._session
+        exists = s.table_exists(identifier)
+        if exists and mode == "error_if_exists":
+            raise PlanningError(f"table {identifier} already exists")
+        if not exists:
+            if not create:
+                raise PlanningError(f"table {identifier} does not exist (create=False)")
+            s.create_table(
+                identifier, self.schema, partition_by=partition_by, sort_by=sort_by,
+                properties=properties,
+            )  # fmt: skip
+            return s.iceberg_table(identifier).append(self, branch=branch)
+        handle = s.iceberg_table(identifier)
+        if mode == "overwrite":
+            return handle.overwrite(self, where=where)
+        if mode == "overwrite_partitions":
+            return handle.overwrite_partitions(self)
+        return handle.append(self, branch=branch)
 
     def count(self, *, engine: Engine | None = None) -> int:
         """Number of rows (runs a ``COUNT(*)`` query)."""

@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 import pyarrow as pa
@@ -23,9 +24,13 @@ from polaray.config import S3Settings
 from polaray.execution.partitioning import OutputSpec, sample_keys, split
 from polaray.iceberg.reader import ReadContext, ReadMetrics, read_split
 from polaray.iceberg.splits import ScanSplit
+from polaray.iceberg.writer import WriteSpec, write_frame
 from polaray.observability.logging import get_logger, log_context
 from polaray.plan import expressions as ir
 from polaray.plan import logical as lp
+
+if TYPE_CHECKING:
+    from pyiceberg.manifest import DataFile
 
 log = get_logger(__name__)
 
@@ -203,3 +208,20 @@ def run_sample(ctx: TaskContext, keys: tuple[ir.Expr, ...], k: int, *tables: pa.
     """Up to ``k`` sampled sort-key rows of one partition (for range boundaries)."""
     df = from_arrow(tables, ctx.input_schemas[0])
     return to_arrow(sample_keys(df, keys, k, seed=ctx.task_index))
+
+
+def run_write(ctx: TaskContext, spec: WriteSpec, *tables: pa.Table) -> list[DataFile]:
+    """Write one partition's rows as Iceberg data files (task id = partition index)."""
+    with log_context(query_id=ctx.query_id, stage_id=ctx.stage_id, task_id=ctx.task_index):
+        try:
+            _maybe_inject_fault(ctx)
+            df = from_arrow(tables, ctx.input_schemas[0])
+            return write_frame(df, spec, ctx.task_index)
+        except Exception as e:
+            _annotate(e, ctx)
+            raise
+
+
+def run_job(fn: Callable[[Any], Any], job: Any) -> Any:
+    """Generic task body for self-contained jobs (e.g. copy-on-write file rewrites)."""
+    return fn(job)

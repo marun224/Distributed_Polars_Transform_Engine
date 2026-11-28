@@ -1,0 +1,103 @@
+[project]
+name = "polaray"
+version = "0.1.0.dev0"
+description = "Distributed ETL engine: Polars compute, Ray execution, Apache Iceberg storage, KubeRay deployment."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12,<3.13"
+authors = [{ name = "polaray contributors" }]
+keywords = ["polars", "ray", "iceberg", "etl", "distributed", "kuberay", "dataframe"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+]
+dependencies = [
+    "polars>=2.2",
+    "pyarrow>=26.0",
+    "ray[default]>=2.60",
+    "pyiceberg[pyarrow]>=0.12",
+    "sqlglot>=30.0",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "python-dotenv>=1.0",
+    "structlog>=24.4",
+    "typer>=0.15",
+]
+
+[project.optional-dependencies]
+otel = ["opentelemetry-sdk>=1.28", "opentelemetry-api>=1.28"]
+
+[project.scripts]
+polaray = "polaray.cli:app"
+
+[dependency-groups]
+dev = [
+    "uv>=0.13",
+    "pip>=25.0",
+    "pytest>=8.3",
+    "pytest-xdist>=3.6",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+    "pre-commit>=4.0",
+    "ty>=0.0.112",
+    "sqlalchemy>=2.0",
+    "pyiceberg-core>=0.11.0",
+]
+notebook = [
+    "ipykernel>=6.29",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+default-groups = ["dev", "notebook"]
+# uv cache (C:) and project (E:) are on different drives → hardlinks impossible.
+link-mode = "copy"
+# Windows Application Control on the dev box blocks SQLAlchemy's compiled (Cython) modules.
+# Build it from source as pure Python instead (dev/test-only dependency for local catalogs).
+no-binary-package = ["sqlalchemy"]
+
+[tool.uv.extra-build-variables]
+sqlalchemy = { DISABLE_SQLALCHEMY_CEXT = "1" }
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: requires the live Iceberg REST catalog + MinIO (POLARAY_* env / .env)",
+    "distributed: starts a local multi-worker Ray cluster",
+    "slow: long-running tests",
+]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PTH", "N"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["polaray"]
+
+# ---------------------------------------------------------------- ty (type checker)
+# mypy is not used: its compiled runtime (librt) is blocked by Windows Application Control here.
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.rules]
+possibly-unresolved-reference = "error"
+
+# ---------------------------------------------------------------- coverage
+[tool.coverage.run]
+source = ["polaray"]
+branch = true

@@ -1,0 +1,105 @@
+# Command Log
+
+Every shell command executed for this project, in order. Shell: PowerShell (Windows) unless noted.
+Python/package/test commands run inside the project venv (`.\.venv\Scripts\Activate.ps1`, then `uv ...`).
+
+> **Note (this PC):** Windows Application Control blocks venv console-script launchers such as
+> `pytest.exe`. Always run tools as modules: `uv run python -m pytest`, `uv run python -m ruff`,
+> `uv run python -m ty`. Native modules can also be blocked the first time they load; re-running fixes it.
+
+---
+
+## 2026-11-28 — Planning (read-only environment inspection)
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 1 | `Get-ChildItem -Force` | List workspace contents (empty) |
+| 2 | `uv --version` | Check uv (not installed) |
+| 3 | `python --version` | Check Python (3.12.10) |
+| 4 | `kubectl version --client` | Check kubectl (v1.36.1) |
+| 5 | `docker --version` | Check Docker (29.8.0) |
+| 6 | `git --version` | Check git (2.55.0) |
+| 7 | `kubectl config get-contexts` | List k8s contexts (`kind-temporal-poc` current) |
+| 8 | `Get-Command kind,minikube,helm,k3d` | Check local cluster tools (none on PATH) |
+| 9 | `py -0p` | List installed Python interpreters (3.12 only) |
+
+## 2026-11-28 — Phase 0: bootstrap & connectivity
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 10 | `docker ps --format "table {{.Names}}\t{{.Image}}\t{{.Ports}}"` | Locate catalog/MinIO containers (catalog on host port 8182) |
+| 11 | `Invoke-WebRequest http://localhost:{8181,8182}/v1/config` ; `Invoke-WebRequest http://localhost:9100/minio/health/live` | Probe REST catalog ports and MinIO health |
+| 12 | `py -3.12 -m venv .venv` | Create project virtual environment (Python 3.12.10) |
+| 13 | `.\.venv\Scripts\Activate.ps1` | Activate venv (prefix for all following commands) |
+| 14 | `python -m pip install --upgrade pip uv` | Install uv inside the venv (uv 0.13.10, pip 26.3) |
+| 15 | `mkdir -p src/polaray/{api,plan,optimizer,physical,execution,iceberg,sql,memory,observability} tests/{unit,integration} scripts notebooks examples deploy docs benchmarks` (bash) | Create project skeleton |
+| 16 | `Set-Content .python-version "3.12"` | Pin interpreter for uv |
+| 17 | `uv sync` | Resolve deps → `uv.lock`, install into `.venv` |
+| 18 | `uv pip list` ; `uv run polaray version` | Verify installed versions and CLI |
+| 19 | `uv sync` | Re-sync after raising lower bounds |
+| 20 | `uv run python -m ipykernel install --user --name polaray --display-name "Python 3.12 (polaray)"` | Register Jupyter kernel for the venv |
+| 21 | `uv run jupyter kernelspec list` | Verify kernel (blocked by Application Control → checked `kernel.json` instead) |
+| 22 | `Get-Content $env:APPDATA\jupyter\kernels\polaray\kernel.json` | Confirm kernel points to venv python |
+| 23 | `Copy-Item .env.example .env` | Create local (gitignored) env config |
+| 24 | `uv run pytest tests/unit -q` | Run unit tests (blocked: `pytest.exe` launcher) |
+| 25 | `uv run python -m pytest tests/unit -q` | Run unit tests as module (first-load DLL block, then pass) |
+| 26 | `uv run --no-sync python -c "import <polars|pyarrow|pyiceberg|sqlglot|ray>"` | Isolate blocked DLL |
+| 27 | `uv run --no-sync python -m ruff check src tests` | Lint |
+| 28 | `uv run --no-sync python -m ruff format src tests` | Format |
+| 29 | `uv run --no-sync python -m mypy` | Type-check (blocked: `librt\internal.pyd`) |
+| 30 | `uv add --dev ty` ; `uv run --no-sync python -m ty check src` | Add + run ty type checker |
+| 31 | `uv remove --dev mypy` | Drop mypy (unusable on this PC) |
+| 32 | `uv run --no-sync python -m ty check` ; `uv run --no-sync python -m pytest tests/unit -q` | Type-check + unit tests (18 passed) |
+| 33 | `uv run --no-sync python scripts/smoke_connectivity.py` | Connectivity smoke (1st run: pyarrow `_dataset` first-load block) |
+| 34 | `uv run --no-sync python -c "import pyarrow.dataset, pyarrow._s3fs, pyarrow.parquet"` | Confirm pyarrow modules load on retry |
+| 35 | `uv run --no-sync python scripts/smoke_connectivity.py` | Connectivity smoke — OK; created namespace `polaray_test` |
+| 36 | `uv run --no-sync python scripts/smoke_ray.py` | Local Ray cluster + Polars tasks — OK |
+| 37 | `Get-CimInstance Win32_ComputerSystem / Win32_OperatingSystem` | Check RAM/CPU (15.8 GB total, ~2.5 GB free, 8 CPUs) |
+| 38 | `uv run --no-sync python -m ruff check src tests scripts --fix` ; `... ruff format src tests scripts` ; `... ty check src tests scripts` ; `... pytest -q` | Final checks — 23 passed, lint/types clean |
+
+## 2026-11-28 — Phase 1: Iceberg read foundation
+
+> Small file-editing helper snippets (bash heredocs) were run with the system Python 3.12 early in
+> this phase; they only rewrite source text, no packages involved. Later ones use `.venv/Scripts/python.exe`.
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 39 | `grep` / `sed` over `.venv/Lib/site-packages/pyiceberg/...` (bash) | Study pyiceberg 0.12 scan planning, literals, schema & Arrow helpers |
+| 40 | `uv add --dev "sqlalchemy>=2.0"` | SQLite-backed local Iceberg catalog for hermetic unit tests |
+| 41 | `uv run --no-sync python -c "<expression IR smoke test>"` | Validate IR semantics on Polars 2.2 |
+| 42 | `uv run --no-sync python -m ruff check/format src` ; `uv run --no-sync python -m ty check src --output-format concise` | Lint / format / type-check (iterated) |
+| 43 | `uv run --no-sync python scripts/phase1_demo.py` | Live demo (1st run: `pyroaring` first-load block; then OK, pyiceberg cross-check MATCH) |
+| 44 | `uv run --no-sync python -m pytest tests/unit/test_scan_local.py -q` | Local-catalog tests (blocked: SQLAlchemy Cython `_result_cy.pyd`, persistent) |
+| 45 | `grep -rn DISABLE_SQLALCHEMY_CEXT_RUNTIME .venv/Lib/site-packages/sqlalchemy` ; `grep ... pyiceberg/catalog/memory.py` | Look for a runtime switch / non-SQLAlchemy catalog (none) |
+| 46 | `uv sync --reinstall-package sqlalchemy` (pyproject: `no-binary-package` + `DISABLE_SQLALCHEMY_CEXT=1`) | Rebuild SQLAlchemy as pure Python (0 `.pyd` files) |
+| 47 | `New-Item -ItemType File tests\__init__.py, tests\unit\__init__.py, tests\integration\__init__.py` | Make test dirs packages |
+| 48 | `uv remove --dev hypothesis` | Hypothesis `_native` DLL blocked persistently; unused so far → deferred |
+| 49 | `uv add --dev pyiceberg-core` ; `uv run --no-sync python -c "import pyiceberg_core"` | Needed by pyiceberg to write `day()`-partitioned test tables |
+| 50 | `uv run --no-sync python -m pytest tests/unit -q --tb=short` | Unit tests (iterated to green: 110 passed) |
+| 51 | `uv run --no-sync python -m pytest -q --tb=short` | Full suite incl. live integration — **120 passed** |
+| 52 | `uv run --no-sync python -m ruff check src tests scripts --fix` ; `... ruff format ...` ; `... ty check src tests scripts` | Final lint / format / types — clean |
+| 53 | `uv run --no-sync python scripts/phase1_demo.py [--no-verify]` | Final demo (planner estimates match bytes read) |
+
+## 2026-11-28 — Git + GitHub (user approved: public repo `marun224/Distributed_Polars_Transform_Engine`)
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 54 | `gh --version` ; `gh auth status` ; `git config --global user.name/user.email` ; `Test-Path .git` | Check GitHub CLI login (marun224), git identity, repo state |
+| 55 | `git init -b main` | Create repository on `main` |
+| 56 | `git config user.name marun224` ; `git config user.email <id>+marun224@users.noreply.github.com` (id via `gh api user --jq .id`) | Repo-local author with GitHub noreply email |
+| 57 | `gh api /licenses/apache-2.0 --jq .body \| Out-File LICENSE -Encoding ascii` | Official Apache-2.0 license text |
+| 58 | `git config core.autocrlf false` ; `git add -A` ; `git add --renormalize .` | Stage files; LF line endings enforced by `.gitattributes` |
+| 59 | `git check-ignore -v .env .venv polaray.toml` ; `git grep --cached -n -I -i -E "gho_\|ghp_\|github_pat_\|aws_secret\|PRIVATE\|@gmail\.com\|password\s*="` | Verify secrets are ignored; scan staged content |
+| 60 | `uv run --no-sync python -m pre_commit install` ; `uv run --no-sync python -m pre_commit run --all-files` | Install hooks (ruff check, ruff format, ty) — all passed |
+| 61 | `uv run --no-sync python -m pytest -q` | Pre-commit test run (1st: first-load DLL block; re-run: 120 passed) |
+| 62 | `git commit -F <message file>` | Initial commit: Phase 0 + Phase 1 |
+| 63 | `gh repo create Distributed_Polars_Transform_Engine --public --source . --remote origin --push --description "..."` | Create public GitHub repo and push `main` |
+
+### Re-run checks
+```powershell
+.\.venv\Scripts\Activate.ps1
+uv run python -m pytest -q
+uv run python scripts/smoke_connectivity.py
+uv run python scripts/smoke_ray.py
+uv run python scripts/phase1_demo.py
+```

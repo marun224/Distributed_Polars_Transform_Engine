@@ -1,0 +1,33 @@
+# Copy to polaray.toml (gitignored). Environment variables (POLARAY_*) and .env override this file.
+# Keep credentials in .env / environment, not here.
+
+[catalog]
+name = "rest"
+uri = "http://localhost:8182"        # in kind pods: http://host.docker.internal:8182
+warehouse = "s3://warehouse/"
+
+[s3]
+endpoint = "http://localhost:9100"
+region = "us-east-1"
+path_style_access = true
+
+[ray]
+# address = "auto"
+namespace = "polaray"
+
+[execution]
+target_split_bytes = 134217728       # 128 MiB
+target_partition_bytes = 268435456   # 256 MiB
+shuffle_partitions = "auto"
+broadcast_threshold_bytes = 67108864 # 64 MiB
+max_task_retries = 3
+
+[write]
+target_file_size_bytes = 536870912   # 512 MiB
+compression = "zstd"
+commit_retries = 4
+
+[observability]
+log_format = "console"
+log_level = "INFO"
+metrics = true

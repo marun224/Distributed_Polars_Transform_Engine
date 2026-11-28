@@ -1,0 +1,5 @@
+# Normalize to LF in the repo and working tree (code runs in Linux containers / KubeRay).
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.parquet binary
+*.png binary

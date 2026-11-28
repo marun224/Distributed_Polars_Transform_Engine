@@ -95,6 +95,22 @@ Python/package/test commands run inside the project venv (`.\.venv\Scripts\Activ
 | 62 | `git commit -F <message file>` | Initial commit: Phase 0 + Phase 1 |
 | 63 | `gh repo create Distributed_Polars_Transform_Engine --public --source . --remote origin --push --description "..."` | Create public GitHub repo and push `main` |
 
+## 2026-11-28 — Phase 2: logical plan, API, optimizer, local executor
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 64 | `uv run --no-sync python -c "import inspect, polars as pl; ... inspect.signature(...)"` | Check Polars 2.2 signatures (over, rolling_*, rank, str/dt namespaces, join, unique, sort, top_k, concat) |
+| 65 | `.venv/Scripts/python.exe -m ruff format/check src/polaray/plan` ; `... -m ty check src --output-format concise` | Lint / type-check extended IR (iterated through the phase) |
+| 66 | `uv run --no-sync python <scratchpad>/ir_smoke.py` | Smoke-test windows, CASE, functions, wildcards against Polars |
+| 67 | `uv run --no-sync python <scratchpad>/api_smoke.py` | End-to-end API check, optimizer on/off; confirm debug logs silent |
+| 68 | `uv run --no-sync python -m pytest tests/unit/test_logging.py -q` | Logging still correct after quiet default |
+| 69 | `uv run --no-sync python -m pytest tests/unit/test_optimizer.py tests/unit/test_frame_api.py -q --tb=short` | Optimizer + differential corpus (iterated: tolerant float compare) |
+| 70 | `uv run --no-sync python -m pytest tests/unit/test_session_iceberg.py -q --tb=short` | Session over hermetic local Iceberg catalog |
+| 71 | `uv run --no-sync python -m pytest tests/integration/test_api_nyc.py -q --tb=short` | Live taxi API tests (iterated: named group_by keys added) |
+| 72 | `uv run --no-sync python scripts/phase2_demo.py` | Phase 2 demo (Git Bash run hit a console-encoding error; PowerShell run OK) |
+| 73 | `uv run --no-sync python -m ruff check src tests scripts --fix` ; `... ruff format ...` ; `... ty check src tests scripts` ; `... pytest -q` | Final checks — clean, **193 passed** |
+| 74 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 2 commit |
+
 ### Re-run checks
 ```powershell
 .\.venv\Scripts\Activate.ps1
@@ -102,4 +118,5 @@ uv run python -m pytest -q
 uv run python scripts/smoke_connectivity.py
 uv run python scripts/smoke_ray.py
 uv run python scripts/phase1_demo.py
+uv run python scripts/phase2_demo.py
 ```

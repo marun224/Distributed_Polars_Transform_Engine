@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import polars as pl
 
 from polaray.config import PolarayConfig, S3Settings
-from polaray.iceberg.reader import ReadMetrics, empty_frame, read_split
+from polaray.iceberg.reader import ReadMetrics, empty_frame, read_slice, read_split
 from polaray.iceberg.scan_planner import ScanPlan, plan_scan
 from polaray.iceberg.snapshots import AsOf
 from polaray.plan import expressions as ir
@@ -47,12 +47,22 @@ class ScanResult:
 
 
 def read_plan(
-    plan: ScanPlan, s3: S3Settings, *, max_workers: int | None = None
+    plan: ScanPlan,
+    s3: S3Settings,
+    *,
+    max_workers: int | None = None,
+    limit: int | None = None,
 ) -> tuple[pl.DataFrame, ReadMetrics]:
-    """Execute a scan plan locally; splits are read concurrently and concatenated in order."""
+    """Execute a scan plan locally; splits are read concurrently and concatenated in order.
+
+    With ``limit``, splits are read one at a time and reading stops once enough rows were
+    produced (rows already pass the scan predicate, so the first ``limit`` rows are final).
+    """
     ctx = plan.read_context()
     if not plan.splits:
         return empty_frame(ctx), ReadMetrics()
+    if limit is not None:
+        return _read_with_limit(plan, s3, limit)
     workers = max(1, min(len(plan.splits), max_workers or os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda sp: read_split(ctx, sp, s3), plan.splits))
@@ -62,6 +72,25 @@ def read_plan(
         frames.append(df)
         metrics.merge(m)
     return pl.concat(frames, how="vertical", rechunk=False), metrics
+
+
+def _read_with_limit(
+    plan: ScanPlan, s3: S3Settings, limit: int
+) -> tuple[pl.DataFrame, ReadMetrics]:
+    ctx = plan.read_context()
+    metrics = ReadMetrics()
+    frames: list[pl.DataFrame] = []
+    rows = 0
+    for sl in (sl for split in plan.splits for sl in split.slices):  # stop per slice, not split
+        if rows >= limit:
+            break
+        df, m = read_slice(ctx, sl, s3)
+        frames.append(df)
+        metrics.merge(m)
+        rows += df.height
+    if not frames:
+        return empty_frame(ctx), metrics
+    return pl.concat(frames, how="vertical", rechunk=False).head(limit), metrics
 
 
 def read_table(

@@ -18,6 +18,19 @@ import structlog
 
 _CONFIGURED = False
 
+# Library default until configure_logging() runs: defer to stdlib levels (root = WARNING), so
+# importing polaray never spams debug output into a host application.
+structlog.configure(
+    processors=[
+        structlog.stdlib.filter_by_level,
+        structlog.stdlib.add_log_level,
+        structlog.processors.KeyValueRenderer(key_order=["level", "event"]),
+    ],
+    logger_factory=structlog.stdlib.LoggerFactory(),
+    wrapper_class=structlog.stdlib.BoundLogger,
+    cache_logger_on_first_use=False,
+)
+
 
 def configure_logging(
     level: str = "INFO",

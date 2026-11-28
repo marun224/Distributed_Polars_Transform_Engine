@@ -1,9 +1,48 @@
-"""polaray — distributed ETL on Polars + Ray + Apache Iceberg."""
+"""polaray — distributed ETL on Polars + Ray + Apache Iceberg.
+
+Polars-inspired, lazy API::
+
+    import polaray as pr
+    from polaray import col
+
+    s = pr.Session.from_config()
+    (s.table("nyc.yellow_tripdata")
+      .filter(col("trip_distance") > 0)
+      .group_by("PULocationID")
+      .agg(trips=pr.len(), revenue=col("total_amount").sum())
+      .sort("revenue", descending=True)
+      .head(10)
+      .collect())
+"""
 
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 
+from polaray.api.frame import DistFrame, GroupBy, concat
+from polaray.api.functions import (
+    all,
+    coalesce,
+    cols,
+    concat_str,
+    count,
+    exclude,
+    first,
+    last,
+    len,
+    max,
+    max_horizontal,
+    mean,
+    median,
+    min,
+    min_horizontal,
+    n_unique,
+    row_number,
+    std,
+    sum,
+    sum_horizontal,
+    var,
+)
 from polaray.config import PolarayConfig, load_config
 from polaray.errors import (
     PlanningError,
@@ -11,7 +50,8 @@ from polaray.errors import (
     SnapshotNotFoundError,
     UnsupportedMergeOnReadError,
 )
-from polaray.plan.expressions import Expr, col, lit
+from polaray.plan.expressions import ColumnNotFoundError, Expr, col, lit, when
+from polaray.session import Session
 
 try:
     __version__ = version("polaray")
@@ -19,14 +59,41 @@ except PackageNotFoundError:  # pragma: no cover - running from a source tree wi
     __version__ = "0.0.0+unknown"
 
 __all__ = [
+    "ColumnNotFoundError",
+    "DistFrame",
     "Expr",
+    "GroupBy",
     "PlanningError",
     "PolarayConfig",
     "PolarayError",
+    "Session",
     "SnapshotNotFoundError",
     "UnsupportedMergeOnReadError",
     "__version__",
+    "all",
+    "coalesce",
     "col",
+    "cols",
+    "concat",
+    "concat_str",
+    "count",
+    "exclude",
+    "first",
+    "last",
+    "len",
     "lit",
     "load_config",
+    "max",
+    "max_horizontal",
+    "mean",
+    "median",
+    "min",
+    "min_horizontal",
+    "n_unique",
+    "row_number",
+    "std",
+    "sum",
+    "sum_horizontal",
+    "var",
+    "when",
 ]

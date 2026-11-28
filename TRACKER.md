@@ -2,7 +2,7 @@
 
 Legend: `[x]` completed · `[~]` in progress · `[ ]` pending · `[-]` deferred (see Deferred section for reason)
 
-Last updated: 2026-11-28 (Phase 1 complete)
+Last updated: 2026-11-28 (Phase 2 complete)
 
 ---
 
@@ -47,12 +47,21 @@ Last updated: 2026-11-28 (Phase 1 complete)
 - [-] Distributed manifest planning / footer caching — Phase 9
 - [-] Delete guard on a real merge-on-read table (verified via proxy manifest) — when such a table exists
 
-## Phase 2 — Logical plan, API, optimizer, local executor
-- [ ] Full expression IR + type inference
-- [ ] Logical nodes + lazy `DistFrame` API
-- [ ] Optimizer rules (folding, filter merge, predicate pushdown, projection pruning, limit/TopN)
-- [ ] `explain()`
-- [ ] Physical operators + local executor (reference engine)
+## Phase 2 — Logical plan, API, optimizer, local executor ✅ (awaiting review)
+- [x] Expression IR extended — `FunctionCall` registry (math, string, temporal, rank/lag/cum/rolling), `Case` (when/then/otherwise), `AggExpr`, `WindowExpr` (`.over(partition…, order_by=…)`), `Wildcard` (`all()/cols()/exclude()`), analysis helpers (row-dependence, aggregation, substitution) — `plan/expressions.py`, `plan/functions.py`
+- [x] Type inference: each node's semantics defined once (`apply` on LazyFrames) → schema = `apply` on empty frames, so planned schema ≡ executed schema — `plan/logical.py`
+- [x] Logical nodes: IcebergScan, InMemoryScan, Filter, Project, WithColumns, Aggregate, Join (inner/left/right/full/semi/anti/cross), Sort, TopN, Limit, Distinct, Union
+- [x] Optimizer (fixed point + final pruning) — constant folding & boolean simplification; filter merging; predicate pushdown with substitution through projections, aggregate keys, join side/type rules (incl. shared-key both sides), union, distinct subset; barriers for windows and row-dependent predicates; limit pushdown (TopN, through row-wise projections, into scans/unions, limit merging); column pruning (scans keep ≥1 column); redundant-project removal — `optimizer/`
+- [x] `explain(optimized=…, iceberg=…)` — plan tree, rules applied, Iceberg scan planning reports
+- [x] Local executor (reference engine): optimized plan → one Polars LazyFrame; Iceberg scans with pushed columns/predicate/limit (slice-level early stop) — `execution/local.py`
+- [x] `DistFrame` API: select / with_columns / filter(+kwargs) / sort / head / slice / unique / drop / rename / group_by(named keys).agg / len / join / union / concat / explain / execute / collect / to_arrow / count — `api/frame.py`, `api/functions.py`
+- [x] `Session`: from_config, lazy catalog, `table()` with time travel, from_polars/from_arrow, list namespaces/tables — `session.py`
+- [x] Library logging stays quiet until `configure_logging()`
+- [x] `scripts/phase2_demo.py` — live: Q2 revenue (10.8M rows) in ~1.2 s, window rank, limit early-stop
+- [x] Tests: **193 passing** (179 unit incl. 25-query differential corpus vs plain Polars + optimizer on/off; 14 live integration); ruff + ty clean
+- [-] Stage-based physical operators → Phase 3 (local executor compiles straight to one Polars plan; the distributed stage/exchange layer is where physical operators earn their keep)
+- [-] Mixed ASC/DESC keys in a window `order_by`; list/explode functions; pivot/unpivot; raw `pl.Expr` escape hatch
+- [-] Row-group-level early stop for `LIMIT` (currently per file slice) — Phase 7
 
 ## Phase 3 — Distributed execution on Ray (narrow ops)
 - [ ] Physical planner, partitioning model, stage DAG
@@ -116,3 +125,6 @@ Last updated: 2026-11-28 (Phase 1 complete)
 | hypothesis (property tests) | Native `_native` module blocked by Application Control; removed from dev deps | Phase 4 (pure-Python pin or Linux CI) |
 | Nested-field rename projection | Top-level field-id projection covers common evolution | On demand |
 | Polars-native Parquet reader path | pyarrow + zero-copy conversion is correct and fast enough now | Phase 7 |
+| Physical operator layer | Local engine compiles to one Polars plan; stages/exchanges arrive with Ray | Phase 3 |
+| Mixed-direction window ORDER BY, list/explode, pivot, `pl.Expr` escape hatch | Not needed for core ETL yet | On demand |
+| Row-group-level LIMIT early stop | Slice-level stop already avoids most I/O | Phase 7 |

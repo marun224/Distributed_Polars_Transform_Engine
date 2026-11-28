@@ -22,6 +22,7 @@ from __future__ import annotations
 import builtins
 import datetime as dt
 import difflib
+import math
 import operator
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import Field, dataclass, fields, replace
@@ -30,6 +31,8 @@ from typing import Any, cast
 from typing import Literal as TypingLiteral
 
 import polars as pl
+
+from polaray.plan.functions import get_function
 
 LiteralValue = None | bool | int | float | str | bytes | Decimal | dt.date | dt.datetime | dt.time
 
@@ -111,16 +114,26 @@ class Expr:
 
     # ----------------------------------------------------------------- tree protocol
     def children(self) -> tuple[Expr, ...]:
-        return tuple(
-            getattr(self, f.name) for f in _fields(self) if isinstance(getattr(self, f.name), Expr)
-        )  # type: ignore[arg-type]
+        """Child expressions: ``Expr`` fields and tuples of ``Expr``, in field order."""
+        out: list[Expr] = []
+        for f in _fields(self):
+            v = getattr(self, f.name)
+            if isinstance(v, Expr):
+                out.append(v)
+            elif _is_expr_tuple(v):
+                out.extend(v)
+        return tuple(out)
 
     def with_children(self, children: Sequence[Expr]) -> Expr:
         """Rebuild this node with new child expressions (same order as :meth:`children`)."""
         it = iter(children)
-        updates = {
-            f.name: next(it) for f in _fields(self) if isinstance(getattr(self, f.name), Expr)
-        }
+        updates: dict[builtins.str, Any] = {}
+        for f in _fields(self):
+            v = getattr(self, f.name)
+            if isinstance(v, Expr):
+                updates[f.name] = next(it)
+            elif _is_expr_tuple(v):
+                updates[f.name] = tuple(next(it) for _ in v)
         return replace(cast(Any, self), **updates)
 
     def walk(self) -> Iterator[Expr]:
@@ -152,11 +165,15 @@ class Expr:
 
     @property
     def output_name(self) -> builtins.str:
-        """Name of the column this expression produces (left-most column, like Polars)."""
+        """Name of the column this expression produces (Polars' own naming rules)."""
+        try:
+            name = self.to_polars().meta.output_name(raise_if_undetermined=False)
+        except Exception:
+            name = None
+        if name:
+            return name
         for n in self.walk():
-            if isinstance(n, Alias):
-                return n.name
-            if isinstance(n, Column):
+            if isinstance(n, (Alias, Column)):
                 return n.name
         return "literal"
 
@@ -285,18 +302,200 @@ class Expr:
     def cast(self, dtype: pl.DataType | type[pl.DataType]) -> Expr:
         return Cast(self, _dtype_instance(dtype))
 
+    # ----------------------------------------------------------------- aggregations
+    def sum(self) -> Expr:
+        return AggExpr("sum", self)
+
+    def mean(self) -> Expr:
+        return AggExpr("mean", self)
+
+    def min(self) -> Expr:
+        return AggExpr("min", self)
+
+    def max(self) -> Expr:
+        return AggExpr("max", self)
+
+    def count(self) -> Expr:
+        """Number of non-null values."""
+        return AggExpr("count", self)
+
+    def null_count(self) -> Expr:
+        return AggExpr("null_count", self)
+
+    def n_unique(self) -> Expr:
+        return AggExpr("n_unique", self)
+
+    def first(self) -> Expr:
+        return AggExpr("first", self)
+
+    def last(self) -> Expr:
+        return AggExpr("last", self)
+
+    def median(self) -> Expr:
+        return AggExpr("median", self)
+
+    def std(self, ddof: int = 1) -> Expr:
+        return AggExpr("std", self, (("ddof", ddof),))
+
+    def var(self, ddof: int = 1) -> Expr:
+        return AggExpr("var", self, (("ddof", ddof),))
+
+    def quantile(
+        self,
+        quantile: float,
+        interpolation: TypingLiteral[
+            "nearest", "higher", "lower", "midpoint", "linear"
+        ] = "nearest",
+    ) -> Expr:
+        return AggExpr("quantile", self, (("quantile", quantile), ("interpolation", interpolation)))
+
+    def any(self) -> Expr:
+        return AggExpr("any", self)
+
+    def all(self) -> Expr:
+        return AggExpr("all", self)
+
+    # ----------------------------------------------------------------- scalar functions
+    def abs(self) -> Expr:
+        return FunctionCall("abs", (self,))
+
+    def round(self, decimals: int = 0) -> Expr:
+        return FunctionCall("round", (self,), (("decimals", decimals),))
+
+    def floor(self) -> Expr:
+        return FunctionCall("floor", (self,))
+
+    def ceil(self) -> Expr:
+        return FunctionCall("ceil", (self,))
+
+    def sqrt(self) -> Expr:
+        return FunctionCall("sqrt", (self,))
+
+    def exp(self) -> Expr:
+        return FunctionCall("exp", (self,))
+
+    def log(self, base: float = math.e) -> Expr:
+        return FunctionCall("log", (self,), (("base", base),))
+
+    def log10(self) -> Expr:
+        return FunctionCall("log10", (self,))
+
+    def sign(self) -> Expr:
+        return FunctionCall("sign", (self,))
+
+    def pow(self, exponent: Any) -> Expr:
+        return FunctionCall("pow", (self, _to_expr(exponent)))
+
+    def __pow__(self, exponent: Any) -> Expr:
+        return self.pow(exponent)
+
+    def clip(self, lower: LiteralValue = None, upper: LiteralValue = None) -> Expr:
+        return FunctionCall("clip", (self,), (("lower", lower), ("upper", upper)))
+
+    def fill_null(self, value: Any) -> Expr:
+        return FunctionCall("fill_null", (self, _to_expr(value)))
+
+    def fill_nan(self, value: Any) -> Expr:
+        return FunctionCall("fill_nan", (self, _to_expr(value)))
+
+    # ----------------------------------------------------------------- window / row-dependent
+    def over(
+        self,
+        *partition_by: builtins.str | Expr,
+        order_by: builtins.str | Expr | Sequence[builtins.str | Expr] | None = None,
+        descending: bool | Sequence[bool] = False,
+        nulls_last: bool = False,
+    ) -> Expr:
+        """Evaluate over windows (``PARTITION BY`` keys, optional ``ORDER BY``)."""
+        parts = tuple(_col_or_expr(p) for p in _flatten(partition_by))
+        if order_by is None:
+            orders: tuple[Expr, ...] = ()
+        elif isinstance(order_by, (builtins.str, Expr)):
+            orders = (_col_or_expr(order_by),)
+        else:
+            orders = tuple(_col_or_expr(o) for o in order_by)
+        desc = (
+            tuple(descending) if isinstance(descending, Sequence) else (descending,) * len(orders)
+        )
+        if orders and len(desc) != len(orders):
+            raise ValueError("descending must match the number of order_by keys")
+        if not parts and not orders:
+            raise ValueError("over() needs partition_by keys and/or order_by")
+        return WindowExpr(self, parts, orders, desc if orders else (), nulls_last)
+
+    def rank(
+        self,
+        method: TypingLiteral["average", "min", "max", "dense", "ordinal"] = "average",
+        *,
+        descending: bool = False,
+    ) -> Expr:
+        return FunctionCall("rank", (self,), (("method", method), ("descending", descending)))
+
+    def shift(self, n: int = 1) -> Expr:
+        return FunctionCall("shift", (self,), (("n", n),))
+
+    def diff(self, n: int = 1) -> Expr:
+        return FunctionCall("diff", (self,), (("n", n),))
+
+    def pct_change(self, n: int = 1) -> Expr:
+        return FunctionCall("pct_change", (self,), (("n", n),))
+
+    def cum_sum(self, *, reverse: bool = False) -> Expr:
+        return FunctionCall("cum_sum", (self,), (("reverse", reverse),))
+
+    def cum_count(self, *, reverse: bool = False) -> Expr:
+        return FunctionCall("cum_count", (self,), (("reverse", reverse),))
+
+    def cum_min(self, *, reverse: bool = False) -> Expr:
+        return FunctionCall("cum_min", (self,), (("reverse", reverse),))
+
+    def cum_max(self, *, reverse: bool = False) -> Expr:
+        return FunctionCall("cum_max", (self,), (("reverse", reverse),))
+
+    def cum_prod(self, *, reverse: bool = False) -> Expr:
+        return FunctionCall("cum_prod", (self,), (("reverse", reverse),))
+
+    def _rolling(self, fn: builtins.str, window_size: int, min_samples: int | None) -> Expr:
+        params: tuple[tuple[builtins.str, Any], ...] = (("window_size", window_size),)
+        if min_samples is not None:
+            params += (("min_samples", min_samples),)
+        return FunctionCall(fn, (self,), params)
+
+    def rolling_sum(self, window_size: int, *, min_samples: int | None = None) -> Expr:
+        return self._rolling("rolling_sum", window_size, min_samples)
+
+    def rolling_mean(self, window_size: int, *, min_samples: int | None = None) -> Expr:
+        return self._rolling("rolling_mean", window_size, min_samples)
+
+    def rolling_min(self, window_size: int, *, min_samples: int | None = None) -> Expr:
+        return self._rolling("rolling_min", window_size, min_samples)
+
+    def rolling_max(self, window_size: int, *, min_samples: int | None = None) -> Expr:
+        return self._rolling("rolling_max", window_size, min_samples)
+
+    def rolling_std(self, window_size: int, *, min_samples: int | None = None) -> Expr:
+        return self._rolling("rolling_std", window_size, min_samples)
+
+    # ----------------------------------------------------------------- namespaces
     @property
     def str(self) -> StringNamespace:
         return StringNamespace(self)
 
+    @property
+    def dt(self) -> DateTimeNamespace:
+        return DateTimeNamespace(self)
+
 
 class StringNamespace:
-    """``expr.str.<fn>`` — string predicates (more functions arrive in Phase 2)."""
+    """``expr.str.<fn>`` — string functions."""
 
     __slots__ = ("_expr",)
 
     def __init__(self, expr: Expr) -> None:
         self._expr = expr
+
+    def _call(self, name: builtins.str, **params: Any) -> Expr:
+        return FunctionCall(f"str.{name}", (self._expr,), tuple(params.items()))
 
     def starts_with(self, prefix: builtins.str) -> Expr:
         return StringPredicate("starts_with", self._expr, prefix)
@@ -304,9 +503,113 @@ class StringNamespace:
     def ends_with(self, suffix: builtins.str) -> Expr:
         return StringPredicate("ends_with", self._expr, suffix)
 
-    def contains(self, substring: builtins.str) -> Expr:
-        """Literal (non-regex) substring containment."""
-        return StringPredicate("contains", self._expr, substring)
+    def contains(self, pattern: builtins.str, *, literal: bool = True) -> Expr:
+        """Substring containment (``literal=False`` → regular expression)."""
+        if literal:
+            return StringPredicate("contains", self._expr, pattern)
+        return self._call("contains_regex", pattern=pattern)
+
+    def to_lowercase(self) -> Expr:
+        return self._call("to_lowercase")
+
+    def to_uppercase(self) -> Expr:
+        return self._call("to_uppercase")
+
+    def len_chars(self) -> Expr:
+        return self._call("len_chars")
+
+    def len_bytes(self) -> Expr:
+        return self._call("len_bytes")
+
+    def strip_chars(self, characters: builtins.str | None = None) -> Expr:
+        return self._call("strip_chars", characters=characters)
+
+    def slice(self, offset: int, length: int | None = None) -> Expr:
+        return self._call("slice", offset=offset, length=length)
+
+    def replace(self, pattern: builtins.str, value: builtins.str, *, literal: bool = False) -> Expr:
+        return self._call("replace", pattern=pattern, value=value, literal=literal)
+
+    def replace_all(
+        self, pattern: builtins.str, value: builtins.str, *, literal: bool = False
+    ) -> Expr:
+        return self._call("replace_all", pattern=pattern, value=value, literal=literal)
+
+    def zfill(self, length: int) -> Expr:
+        return self._call("zfill", length=length)
+
+    def to_date(self, format: builtins.str | None = None) -> Expr:
+        return self._call("to_date", format=format)
+
+    def to_datetime(
+        self,
+        format: builtins.str | None = None,
+        *,
+        time_unit: TypingLiteral["ns", "us", "ms"] | None = None,
+    ) -> Expr:
+        return self._call("to_datetime", format=format, time_unit=time_unit)
+
+
+class DateTimeNamespace:
+    """``expr.dt.<fn>`` — temporal functions."""
+
+    __slots__ = ("_expr",)
+
+    def __init__(self, expr: Expr) -> None:
+        self._expr = expr
+
+    def _call(self, name: builtins.str, **params: Any) -> Expr:
+        return FunctionCall(f"dt.{name}", (self._expr,), tuple(params.items()))
+
+    def year(self) -> Expr:
+        return self._call("year")
+
+    def quarter(self) -> Expr:
+        return self._call("quarter")
+
+    def month(self) -> Expr:
+        return self._call("month")
+
+    def week(self) -> Expr:
+        return self._call("week")
+
+    def day(self) -> Expr:
+        return self._call("day")
+
+    def weekday(self) -> Expr:
+        """ISO weekday: Monday = 1 … Sunday = 7."""
+        return self._call("weekday")
+
+    def ordinal_day(self) -> Expr:
+        return self._call("ordinal_day")
+
+    def hour(self) -> Expr:
+        return self._call("hour")
+
+    def minute(self) -> Expr:
+        return self._call("minute")
+
+    def second(self) -> Expr:
+        return self._call("second")
+
+    def date(self) -> Expr:
+        return self._call("date")
+
+    def truncate(self, every: builtins.str) -> Expr:
+        """Truncate to an interval such as ``"1d"``, ``"1h"``, ``"1mo"``."""
+        return self._call("truncate", every=every)
+
+    def month_start(self) -> Expr:
+        return self._call("month_start")
+
+    def epoch(self, time_unit: TypingLiteral["ns", "us", "ms", "s", "d"] = "us") -> Expr:
+        return self._call("epoch", time_unit=time_unit)
+
+    def to_string(self, format: builtins.str) -> Expr:
+        return self._call("to_string", format=format)
+
+    def offset_by(self, by: builtins.str) -> Expr:
+        return self._call("offset_by", by=by)
 
 
 # =========================================================================== nodes
@@ -465,6 +768,206 @@ class Cast(Expr):
         return f"CAST({self.operand.to_sql()} AS {self.dtype})"
 
 
+@dataclass(frozen=True, eq=False, repr=False, slots=True)
+class FunctionCall(Expr):
+    """A named scalar or window function from :data:`polaray.plan.functions.FUNCTIONS`."""
+
+    name: builtins.str
+    args: tuple[Expr, ...]
+    params: tuple[tuple[builtins.str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        get_function(self.name)  # validate early
+
+    @property
+    def row_dependent(self) -> bool:
+        return get_function(self.name).row_dependent
+
+    def to_polars(self) -> pl.Expr:
+        spec = get_function(self.name)
+        return spec.build([a.to_polars() for a in self.args], dict(self.params))
+
+    def to_sql(self) -> builtins.str:
+        spec = get_function(self.name)
+        fname = (spec.sql_name or self.name.split(".")[-1]).upper()
+        parts = [a.to_sql() for a in self.args]
+        parts += [f"{k}={_sql_literal(v)}" for k, v in self.params if v is not None]
+        return f"{fname}({', '.join(parts)})"
+
+
+@dataclass(frozen=True, eq=False, repr=False, slots=True)
+class Case(Expr):
+    """``WHEN c1 THEN v1 [WHEN c2 THEN v2 …] ELSE otherwise``."""
+
+    conditions: tuple[Expr, ...]
+    values: tuple[Expr, ...]
+    otherwise: Expr
+
+    def to_polars(self) -> pl.Expr:
+        chain: Any = pl
+        for c, v in zip(self.conditions, self.values, strict=True):
+            chain = chain.when(c.to_polars()).then(v.to_polars())
+        return chain.otherwise(self.otherwise.to_polars())
+
+    def to_sql(self) -> builtins.str:
+        whens = " ".join(
+            f"WHEN {c.to_sql()} THEN {v.to_sql()}"
+            for c, v in zip(self.conditions, self.values, strict=True)
+        )
+        return f"CASE {whens} ELSE {self.otherwise.to_sql()} END"
+
+
+AGG_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "sum", "mean", "min", "max", "count", "null_count", "n_unique", "first", "last",
+        "median", "std", "var", "quantile", "any", "all", "len",
+    }
+)  # fmt: skip
+
+
+@dataclass(frozen=True, eq=False, repr=False, slots=True)
+class AggExpr(Expr):
+    """An aggregation; ``operand`` is ``None`` only for ``len`` (row count)."""
+
+    func: builtins.str
+    operand: Expr | None = None
+    params: tuple[tuple[builtins.str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.func not in AGG_FUNCTIONS:
+            raise ValueError(f"unknown aggregation {self.func!r}")
+        if (self.operand is None) != (self.func == "len"):
+            raise ValueError("only len() aggregates without an operand")
+
+    def to_polars(self) -> pl.Expr:
+        if self.operand is None:
+            return pl.len()
+        return getattr(self.operand.to_polars(), self.func)(**dict(self.params))
+
+    def to_sql(self) -> builtins.str:
+        if self.operand is None:
+            return "COUNT(*)"
+        extra = "".join(f", {_sql_literal(v)}" for _, v in self.params)
+        return f"{self.func.upper()}({self.operand.to_sql()}{extra})"
+
+
+@dataclass(frozen=True, eq=False, repr=False, slots=True)
+class WindowExpr(Expr):
+    """``function OVER (PARTITION BY … ORDER BY …)``."""
+
+    function: Expr
+    partition_by: tuple[Expr, ...] = ()
+    order_by: tuple[Expr, ...] = ()
+    descending: tuple[bool, ...] = ()
+    nulls_last: bool = False
+
+    def to_polars(self) -> pl.Expr:
+        f = self.function.to_polars()
+        parts = [p.to_polars() for p in self.partition_by] or None
+        if not self.order_by:
+            return f.over(parts)
+        return f.over(
+            parts,
+            order_by=[o.to_polars() for o in self.order_by],
+            descending=self.descending[0] if len(set(self.descending)) == 1 else False,
+            nulls_last=self.nulls_last,
+        )
+
+    def __post_init__(self) -> None:
+        if len(set(self.descending)) > 1:
+            raise ValueError("mixed ascending/descending window ORDER BY is not supported yet")
+
+    def to_sql(self) -> builtins.str:
+        spec = []
+        if self.partition_by:
+            spec.append("PARTITION BY " + ", ".join(p.to_sql() for p in self.partition_by))
+        if self.order_by:
+            spec.append(
+                "ORDER BY "
+                + ", ".join(
+                    o.to_sql() + (" DESC" if d else "")
+                    for o, d in zip(self.order_by, self.descending, strict=True)
+                )
+            )
+        return f"{self.function.to_sql()} OVER ({' '.join(spec)})"
+
+
+@dataclass(frozen=True, eq=False, repr=False, slots=True)
+class Wildcard(Expr):
+    """``all()`` / ``cols(...)`` / ``exclude(...)`` — expanded against the input schema."""
+
+    include: tuple[builtins.str, ...] | None = None
+    exclude: tuple[builtins.str, ...] = ()
+
+    def names(self, schema_names: Sequence[builtins.str]) -> list[builtins.str]:
+        if self.include is not None:
+            missing = [n for n in self.include if n not in schema_names]
+            if missing:
+                raise ColumnNotFoundError(missing[0], schema_names)
+            base = list(self.include)
+        else:
+            base = list(schema_names)
+        return [n for n in base if n not in self.exclude]
+
+    def to_polars(self) -> pl.Expr:
+        e = pl.all() if self.include is None else pl.col(*self.include)
+        return e.exclude(*self.exclude) if self.exclude else e
+
+    def to_sql(self) -> builtins.str:
+        inner = "*" if self.include is None else ", ".join(self.include)
+        return inner + (f" EXCEPT ({', '.join(self.exclude)})" if self.exclude else "")
+
+
+class When:
+    """Builder: ``when(cond).then(v)[.when(c).then(v)…].otherwise(v)``."""
+
+    __slots__ = ("_conds", "_values")
+
+    def __init__(self, conds: tuple[Expr, ...], values: tuple[Expr, ...]) -> None:
+        self._conds, self._values = conds, values
+
+    def then(self, value: Any) -> WhenThen:
+        return WhenThen(self._conds, (*self._values, _to_expr(value)))
+
+
+class WhenThen(Expr):
+    """A ``when…then`` chain that is already usable (``ELSE NULL``) or can be extended."""
+
+    __slots__ = ("_conds", "_values")
+
+    def __init__(self, conds: tuple[Expr, ...], values: tuple[Expr, ...]) -> None:
+        self._conds, self._values = conds, values
+
+    def when(self, condition: Expr) -> When:
+        return When((*self._conds, condition), self._values)
+
+    def otherwise(self, value: Any) -> Expr:
+        return Case(self._conds, self._values, _to_expr(value))
+
+    def _case(self) -> Case:
+        return Case(self._conds, self._values, Literal(None))
+
+    def to_polars(self) -> pl.Expr:
+        return self._case().to_polars()
+
+    def to_sql(self) -> builtins.str:
+        return self._case().to_sql()
+
+    def children(self) -> tuple[Expr, ...]:
+        return self._case().children()
+
+    def with_children(self, children: Sequence[Expr]) -> Expr:
+        return self._case().with_children(children)
+
+    def key(self) -> tuple[Any, ...]:
+        return self._case().key()
+
+
+def when(condition: Expr) -> When:
+    """Start a conditional expression (SQL ``CASE WHEN``)."""
+    return When((condition,), ())
+
+
 # =========================================================================== builders
 def col(name: builtins.str) -> Expr:
     """Reference a column by name."""
@@ -482,6 +985,61 @@ def all_of(*predicates: Expr) -> Expr | None:
     for p in predicates:
         out = p if out is None else BinaryOp("and", out, p)
     return out
+
+
+# =========================================================================== analysis utils
+def contains_aggregation(expr: Expr) -> bool:
+    """True if ``expr`` aggregates (an :class:`AggExpr` not wrapped in a window)."""
+    if isinstance(expr, WindowExpr):
+        return False
+    if isinstance(expr, AggExpr):
+        return True
+    return any(contains_aggregation(c) for c in expr.children())
+
+
+def is_row_dependent(expr: Expr) -> bool:
+    """True if a row's value depends on other rows (windows, rank/cum/shift, bare aggregates).
+
+    Such expressions are barriers: filtering or limiting rows before them changes results.
+    """
+    for n in expr.walk():
+        if isinstance(n, (WindowExpr, AggExpr)):
+            return True
+        if isinstance(n, FunctionCall) and n.row_dependent:
+            return True
+    return False
+
+
+def contains_wildcard(expr: Expr) -> bool:
+    return any(isinstance(n, Wildcard) for n in expr.walk())
+
+
+def expand_wildcards(exprs: Iterable[Expr], schema_names: Sequence[str]) -> list[Expr]:
+    """Replace ``all()`` / ``cols()`` / ``exclude()`` with one expression per matching column."""
+    out: list[Expr] = []
+    for e in exprs:
+        wildcards = [n for n in e.walk() if isinstance(n, Wildcard)]
+        if not wildcards:
+            out.append(e)
+            continue
+        if len({w.key() for w in wildcards}) > 1:
+            raise ValueError(f"an expression may use only one kind of wildcard: {e!r}")
+        for name in wildcards[0].names(schema_names):
+            out.append(e.transform(lambda n, nm=name: Column(nm) if isinstance(n, Wildcard) else n))
+    return out
+
+
+def substitute(expr: Expr, mapping: dict[str, Expr]) -> Expr:
+    """Replace column references by expressions (``{"x": col("a") + 1}``)."""
+    if not mapping:
+        return expr
+    return expr.transform(lambda n: mapping.get(n.name, n) if isinstance(n, Column) else n)
+
+
+def strip_alias(expr: Expr) -> Expr:
+    while isinstance(expr, Alias):
+        expr = expr.operand
+    return expr
 
 
 # =========================================================================== predicate utils
@@ -602,11 +1160,31 @@ def _dtype_instance(dtype: pl.DataType | type[pl.DataType]) -> pl.DataType:
 
 
 def _hashable(v: Any) -> Any:
+    if isinstance(v, Expr):
+        return v.key()
     if isinstance(v, (list, tuple)):
         return tuple(_hashable(x) for x in v)
     if isinstance(v, pl.DataType):
         return repr(v)
     return v
+
+
+def _is_expr_tuple(v: Any) -> bool:
+    return isinstance(v, tuple) and len(v) > 0 and all(isinstance(x, Expr) for x in v)
+
+
+def _col_or_expr(v: builtins.str | Expr) -> Expr:
+    return Column(v) if isinstance(v, builtins.str) else v
+
+
+def _flatten(items: Iterable[Any]) -> list[Any]:
+    out: list[Any] = []
+    for it in items:
+        if isinstance(it, (list, tuple)):
+            out.extend(it)
+        else:
+            out.append(it)
+    return out
 
 
 def _quote_ident(name: builtins.str) -> builtins.str:

@@ -49,6 +49,8 @@ class Session:
         self._catalog = catalog
         self._local = LocalExecutor(self.config)
         self._ray: RayExecutor | None = None
+        self.views: dict[str, DistFrame] = {}
+        self.current_namespace: str | None = None
         if configure_logs:
             obs = self.config.observability
             configure_logging(obs.log_level, obs.log_format)
@@ -127,6 +129,30 @@ class Session:
         from polaray.api.table import IcebergTable
 
         return IcebergTable(self, identifier, engine=engine)
+
+    # ------------------------------------------------------------------ SQL
+    def sql(self, query: str) -> Any:
+        """Run Spark SQL. Queries return a lazy :class:`DistFrame`; DDL/DML execute immediately
+        (DML returns a ``WriteResult``, ``EXPLAIN`` a string). Several ``;``-separated statements
+        run in order; the last result is returned."""
+        from polaray.sql.translator import SqlTranslator
+
+        return SqlTranslator(self).execute(query)
+
+    def register(self, name: str, frame: DistFrame | pl.DataFrame) -> None:
+        """Expose a frame to SQL as a temporary view."""
+        if isinstance(frame, pl.DataFrame):
+            frame = self.from_polars(frame)
+        if frame.session is not self:
+            raise PlanningError("view frame belongs to a different session")
+        self.views[name.lower()] = frame
+
+    def unregister(self, name: str) -> None:
+        self.views.pop(name.lower(), None)
+
+    def use(self, namespace: str) -> None:
+        """Default namespace for unqualified table names in SQL."""
+        self.current_namespace = namespace
 
     # ------------------------------------------------------------------ sources
     def table(

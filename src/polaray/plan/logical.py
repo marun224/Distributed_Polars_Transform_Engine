@@ -293,6 +293,8 @@ class Join(LogicalPlan):
     coalesce: bool | None = None
     #: planner hint set by the optimizer/physical planner (Phase 4)
     strategy: str | None = field(default=None)
+    #: NULL keys match each other (SQL set operations INTERSECT / EXCEPT)
+    nulls_equal: bool = False
 
     def apply(self, inputs: list[pl.LazyFrame]) -> pl.LazyFrame:
         left, right = inputs
@@ -305,6 +307,7 @@ class Join(LogicalPlan):
             how=self.how,
             suffix=self.suffix,
             coalesce=self.coalesce,
+            nulls_equal=self.nulls_equal,
         )
 
     def describe(self) -> str:

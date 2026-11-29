@@ -163,6 +163,24 @@ Python/package/test commands run inside the project venv (`.\.venv\Scripts\Activ
 | 110 | `uv run --no-sync python scripts/phase5_demo.py --engine ray` | Phase 5 demo (iterated: distribution keys → 192 files instead of 731) |
 | 111 | `uv run --no-sync python -m ruff check/format src tests scripts benchmarks` ; `... ty check ...` ; `... pytest -q -p no:cacheprovider` | Final checks — clean, **361 passed** |
 | 112 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 5 commit |
+| 113 | `git push origin main` | Push Phase 5 (`403e440..443b795`) to GitHub (user approved) |
+
+## 2026-11-28/29 — Phase 6: SQL layer (Spark SQL via sqlglot)
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 114 | `uv run --no-sync python <scratchpad>/sqlglot_probe*.py` | Inspect sqlglot 30 Spark ASTs (NOT LIKE `negate` flag, EXTRACT, typed literals, MERGE, partition transforms) |
+| 115 | `uv run --no-sync python -m pytest tests/unit/test_sql.py -q -p no:cacheprovider` | SQL corpus vs Polars SQL / Polars references (iterated: NOT LIKE, EXTRACT, typed literals, mixed-direction windows, USING `*` order) |
+| 116 | `uv run --no-sync python -m pytest tests/unit/test_sql_statements.py -q -p no:cacheprovider` | DDL/DML/time travel/SHOW on a hermetic catalog (fix: VALUES with constant expressions) |
+| 117 | `python -m pytest tests/distributed/test_sql_ray.py -q -p no:cacheprovider` (venv active, ×2) | Corpus on Ray, default + forced-shuffle planning, and SQL DML on Ray (1st run: raylet first-load block; then **207 passed**) |
+| 118 | `docker ps -a` ; `Test-NetConnection localhost -Port 9100` | Live tests failed: REST catalog / MinIO containers had exited |
+| 119 | `docker start iceberg-nyc-postgres-1 iceberg-nyc-minio-1` ; `docker start iceberg-nyc-iceberg-rest-1` | Restart the existing local catalog stack (:8182 / :9100) |
+| 120 | `python -m pytest tests/integration/test_sql_live.py -q -p no:cacheprovider` (venv active) | Live SQL tests (fix: mixed ASC/DESC windows on unsigned `COUNT(*)` keys → dense-rank ordering) |
+| 121 | `python scripts/phase6_demo.py` (venv active, `PYTHONIOENCODING=utf-8`) | Phase 6 demo on Ray (iterated: MERGE source matching real rows) |
+| 122 | `.venv/Scripts/python.exe <scratchpad>/merge_self.py` | Check which zones have trips in the demo's MERGE window |
+| 123 | `python -m ruff format src tests scripts` ; `python -m ruff check src tests scripts` ; `python -m ty check src tests scripts` | Lint / format / type-check — clean |
+| 124 | `python -m pytest tests -q -p no:cacheprovider` (venv active) | Full suite incl. live integration — **716 passed** |
+| 125 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 6 commit |
 
 ### Re-run checks
 ```powershell
@@ -175,5 +193,6 @@ uv run python scripts/phase2_demo.py
 uv run python scripts/phase3_demo.py
 uv run python scripts/phase4_demo.py
 uv run python scripts/phase5_demo.py --engine ray
+uv run python scripts/phase6_demo.py --engine ray
 uv run python benchmarks/taxi_bench.py --months 1
 ```

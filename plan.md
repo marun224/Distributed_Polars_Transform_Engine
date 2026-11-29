@@ -1,6 +1,6 @@
 # Distributed Polars Transform Engine — Implementation Plan
 
-> Status: **v1.0 — decisions confirmed (§15)**. Phase 0 ✅ · Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ · Phase 5 ✅ (awaiting review) · next: Phase 6.
+> Status: **v1.0 — decisions confirmed (§15)**. Phase 0 ✅ · Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ · Phase 5 ✅ · Phase 6 ✅ (awaiting review) · next: Phase 7.
 > Name: **`polaray`** (Polars + Ray), Apache-2.0. "Polaris" is deliberately avoided because Apache Polaris is itself an Iceberg catalog.
 
 ---
@@ -452,6 +452,7 @@ Each phase ends with: tests green, `TRACKER.md` updated (completed/deferred), `C
 - DDL/DML: CREATE TABLE [AS], INSERT INTO/OVERWRITE, DELETE, UPDATE, MERGE INTO, time travel clauses, EXPLAIN [ANALYZE].
 - Temp views, mixing SQL and API.
 - **Exit**: SQL corpus tests (≥80 queries) equal to API/Polars results.
+- **Done (2026-11-29)**: Spark dialect via sqlglot → DistFrame calls (`src/polaray/sql/`); 104-query corpus equal to Polars SQL / Polars references on both engines; DDL/DML/time travel against hermetic and live catalogs. Gaps tracked in TRACKER.md.
 
 ### Phase 7 — Profiling, metrics, memory management (hardening) *(medium)*
 - EXPLAIN ANALYZE / QueryProfile (text + JSON + notebook HTML), skew indicators.

@@ -299,8 +299,8 @@ class Expr:
     def alias(self, name: builtins.str) -> Expr:
         return Alias(self, name)
 
-    def cast(self, dtype: pl.DataType | type[pl.DataType]) -> Expr:
-        return Cast(self, _dtype_instance(dtype))
+    def cast(self, dtype: pl.DataType | type[pl.DataType], *, strict: bool = True) -> Expr:
+        return Cast(self, _dtype_instance(dtype), strict)
 
     # ----------------------------------------------------------------- aggregations
     def sum(self) -> Expr:
@@ -760,9 +760,11 @@ class Alias(Expr):
 class Cast(Expr):
     operand: Expr
     dtype: pl.DataType
+    #: strict=False → values that cannot be converted become NULL (Spark CAST semantics)
+    strict: bool = True
 
     def to_polars(self) -> pl.Expr:
-        return self.operand.to_polars().cast(self.dtype)
+        return self.operand.to_polars().cast(self.dtype, strict=self.strict)
 
     def to_sql(self) -> builtins.str:
         return f"CAST({self.operand.to_sql()} AS {self.dtype})"

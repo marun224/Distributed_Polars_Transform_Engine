@@ -193,6 +193,7 @@ class DistFrame:
         right_on: IntoExpr | Sequence[IntoExpr] | None = None,
         suffix: str = "_right",
         coalesce: bool | None = None,
+        nulls_equal: bool = False,
     ) -> DistFrame:
         if other._session is not self._session:
             raise PlanningError("cannot join frames from different sessions")
@@ -211,7 +212,16 @@ class DistFrame:
         if len(lk) != len(rk) or not lk:
             raise PlanningError("left_on and right_on must have the same, non-zero length")
         return self._derive(
-            lp.Join(self._plan, other._plan, tuple(lk), tuple(rk), how, suffix, coalesce)
+            lp.Join(
+                self._plan,
+                other._plan,
+                tuple(lk),
+                tuple(rk),
+                how,
+                suffix,
+                coalesce,
+                nulls_equal=nulls_equal,
+            )
         )
 
     def union(self, *others: DistFrame, how: lp.UnionHow = "vertical") -> DistFrame:

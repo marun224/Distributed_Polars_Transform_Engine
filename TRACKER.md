@@ -116,11 +116,18 @@ Last updated: 2026-11-28 (Phase 5 complete)
 - [-] Schema evolution / partition evolution API (pyiceberg supports it directly: `table.update_schema()` / `update_spec()`) — wrapper deferred
 - [-] Compaction commits as `overwrite` (pyiceberg has no public `replace` producer); tagged via `polaray.operation=compact`
 
-## Phase 6 — SQL layer (Spark SQL dialect)
-- [ ] Parser/qualifier with catalog schema provider
-- [ ] SELECT surface (joins, CTEs, subqueries, windows, set ops)
-- [ ] DDL/DML + time travel + EXPLAIN [ANALYZE]
-- [ ] Temp views; SQL corpus tests
+## Phase 6 — SQL layer (Spark SQL dialect) ✅ (awaiting review)
+- [x] `sql/scope.py` — alias-prefixed internal columns (`o.id`), case-insensitive resolution, ambiguity errors, USING keys first in `*`, star duplicates named `alias.col`
+- [x] `sql/expressions.py` — operators, generic `negate` flag (NOT LIKE/IN/BETWEEN), LIKE fast paths, CASE/IF, non-strict CAST + typed DATE/TIMESTAMP literals, EXTRACT, ~60 functions, aggregates (+FILTER, COUNT DISTINCT null-safe), windows (rank/row_number/lag/lead/first/last, ROWS frames → rolling/cumulative, mixed ASC/DESC keys via descending dense rank — any dtype)
+- [x] `sql/translator.py` — SELECT (joins incl. comma→inner, USING, semi/anti), WHERE subqueries (IN/NOT IN/EXISTS → semi/anti, scalar → cross join), GROUP BY/HAVING/ORDER BY (ordinals, aliases), DISTINCT, CTEs, VALUES (constant expressions), set ops (nulls_equal joins), time travel (`VERSION AS OF` id/tag, `TIMESTAMP AS OF`); CREATE TABLE/CTAS/TEMP VIEW (partition transforms, TBLPROPERTIES, NOT NULL), INSERT INTO/OVERWRITE/VALUES, DELETE, UPDATE, MERGE, DROP, DESCRIBE, SHOW, USE, EXPLAIN [ANALYZE], multi-statement scripts
+- [x] `Session.sql/register/unregister/use/views`; IR `Cast(strict=)`, `Join(nulls_equal=)`, `dt.total_days`; ruff N802 ignore for sql/expressions.py
+- [x] Spark type semantics: `TIMESTAMP` = zoned (Iceberg `timestamptz`), `TIMESTAMP_NTZ` = naive
+- [x] Tests: **716 passing** (full suite incl. live) — 104-query corpus vs Polars SQL / Polars refs + API/error tests; 21 statement tests on a hermetic catalog; corpus + SQL DML on Ray under default and forced-shuffle planning (207); live SQL vs DataFrame API on the taxi table, SQL write lifecycle in `polaray_test`, SQL on Ray
+- [x] `scripts/phase6_demo.py` — live on Ray: analytics with EXPLAIN pushdowns, CTE+windows, temp view from the API, CTAS (192 files), CoW DELETE/UPDATE/MERGE, time travel, SHOW, DROP PURGE
+- [-] `QUALIFY`, `LATERAL VIEW`/`explode`, `PIVOT`, `GROUPING SETS/ROLLUP/CUBE`, correlated scalar subqueries, non-equi join conditions beyond inner filters — not needed for core ETL yet
+- [-] `WHEN NOT MATCHED BY SOURCE` in MERGE; multiple `WHEN MATCHED THEN UPDATE` clauses
+- [-] Persistent (catalog) views — temp views only
+- [-] `ALTER TABLE` (schema / partition evolution) — tied to the deferred evolution API (Phase 5)
 
 ## Phase 7 — Profiling, metrics, memory management
 - [ ] EXPLAIN ANALYZE / QueryProfile (text/JSON/HTML)
@@ -155,5 +162,5 @@ Last updated: 2026-11-28 (Phase 5 complete)
 | Nested-field rename projection | Top-level field-id projection covers common evolution | On demand |
 | Polars-native Parquet reader path | pyarrow + zero-copy conversion is correct and fast enough now | Phase 7 |
 | Physical operator layer | Local engine compiles to one Polars plan; stages/exchanges arrive with Ray | Phase 3 |
-| Mixed-direction window ORDER BY, list/explode, pivot, `pl.Expr` escape hatch | Not needed for core ETL yet | On demand |
+| list/explode, pivot, `pl.Expr` escape hatch (mixed-direction window ORDER BY done in Phase 6) | Not needed for core ETL yet | On demand |
 | Row-group-level LIMIT early stop | Slice-level stop already avoids most I/O | Phase 7 |

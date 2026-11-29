@@ -97,6 +97,7 @@ FUNCTIONS: dict[str, FunctionSpec] = {
     "dt.epoch": FunctionSpec(_ns("dt", "epoch", "time_unit")),
     "dt.to_string": FunctionSpec(_ns("dt", "to_string", "format"), sql_name="date_format"),
     "dt.offset_by": FunctionSpec(_ns("dt", "offset_by", "by")),
+    "dt.total_days": FunctionSpec(_ns("dt", "total_days"), sql_name="datediff"),
     # ---------------------------------------------------------------- row-dependent (window)
     "rank": FunctionSpec(_m("rank", "method", "descending"), row_dependent=True),
     "row_number": FunctionSpec(lambda a, p: pl.int_range(1, pl.len() + 1), row_dependent=True),

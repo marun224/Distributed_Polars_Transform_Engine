@@ -26,6 +26,7 @@ from polaray.config import WriteSettings
 from polaray.errors import PolarayError
 from polaray.iceberg.writer import delete_files
 from polaray.observability.logging import get_logger
+from polaray.observability.metrics import record_commit
 
 if TYPE_CHECKING:
     from pyiceberg.table import Table
@@ -120,6 +121,7 @@ def commit_files(
             except CommitFailedException as e:
                 result.retries = attempt + 1
                 if attempt == settings.commit_retries:
+                    record_commit(operation, "failed", retries=result.retries)
                     raise
                 delay = settings.commit_backoff_ms / 1000 * (2**attempt)
                 log.warning(
@@ -131,6 +133,11 @@ def commit_files(
             snap = committed.snapshot_by_name(target)
             result.snapshot_id = snap.snapshot_id if snap is not None else None
             log.info("committed", **_log_fields(result))
+            record_commit(
+                operation, "ok", retries=result.retries, files=len(added),
+                records=sum(f.record_count for f in added),
+                bytes_=sum(f.file_size_in_bytes for f in added),
+            )  # fmt: skip
             return result
     except BaseException:
         removed = delete_files(

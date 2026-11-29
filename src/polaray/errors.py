@@ -22,7 +22,16 @@ class PlanningError(PolarayError):
 class ExecutionError(PolarayError):
     """A task failed during distributed execution (after retries, or a non-retryable error)."""
 
-    def __init__(self, message: str, *, stage: int | None = None, task: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: int | None = None,
+        task: int | None = None,
+        oom: bool = False,
+    ) -> None:
         super().__init__(message)
         self.stage = stage
         self.task = task
+        #: the task ran out of memory (eligible for split-and-retry)
+        self.oom = oom

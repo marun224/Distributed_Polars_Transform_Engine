@@ -916,6 +916,7 @@ otel = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "opentelemetry-sdk" },
     { name = "pip" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -949,6 +950,7 @@ provides-extras = ["otel"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "opentelemetry-sdk", specifier = ">=1.28" },
     { name = "pip", specifier = ">=25.0" },
     { name = "pre-commit", specifier = ">=4.0" },
     { name = "pytest", specifier = ">=8.3" },

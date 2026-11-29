@@ -8,7 +8,7 @@ against the current schema as they are added, so mistakes surface where they are
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import polars as pl
 import pyarrow as pa
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from polaray.api.table import WriteResult
     from polaray.execution.local import ExecutionResult
     from polaray.iceberg.ddl import PartitionArg, SortArg
+    from polaray.observability.profiler import QueryProfile
     from polaray.session import Session
 
 IntoExpr = str | ir.Expr
@@ -237,12 +238,40 @@ class DistFrame:
             self._plan, optimized=optimized, iceberg=iceberg, physical=physical
         )
 
-    def execute(self, *, optimize: bool = True, engine: Engine | None = None) -> ExecutionResult:
-        """Run the plan; returns the frame plus details (scan reports, stage metrics, timing)."""
-        return self._session.execute(self._plan, optimize=optimize, engine=engine)
+    def execute(
+        self, *, optimize: bool = True, engine: Engine | None = None, profile: bool = False
+    ) -> ExecutionResult:
+        """Run the plan; returns the frame plus details (scan reports, stage metrics, timing,
+        ``query_profile``). ``profile=True`` adds per-operator statistics (slower)."""
+        return self._session.execute(self._plan, optimize=optimize, engine=engine, profile=profile)
 
-    def collect(self, *, optimize: bool = True, engine: Engine | None = None) -> pl.DataFrame:
-        return self.execute(optimize=optimize, engine=engine).frame
+    @overload
+    def collect(
+        self,
+        *,
+        optimize: bool = True,
+        engine: Engine | None = None,
+        profile: Literal[False] = False,
+    ) -> pl.DataFrame: ...
+
+    @overload
+    def collect(
+        self, *, optimize: bool = True, engine: Engine | None = None, profile: Literal[True]
+    ) -> tuple[pl.DataFrame, QueryProfile]: ...
+
+    def collect(
+        self, *, optimize: bool = True, engine: Engine | None = None, profile: bool = False
+    ) -> pl.DataFrame | tuple[pl.DataFrame, QueryProfile]:
+        """Run and return the result; with ``profile=True`` also its :class:`QueryProfile`."""
+        res = self.execute(optimize=optimize, engine=engine, profile=profile)
+        if profile:
+            assert res.query_profile is not None
+            return res.frame, res.query_profile
+        return res.frame
+
+    def profile(self, *, engine: Engine | None = None) -> tuple[pl.DataFrame, QueryProfile]:
+        """Run in profile mode: the result plus per-stage and per-operator statistics."""
+        return self.collect(engine=engine, profile=True)
 
     def to_polars(self, *, engine: Engine | None = None) -> pl.DataFrame:
         return self.collect(engine=engine)

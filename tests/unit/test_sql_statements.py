@@ -282,7 +282,7 @@ def test_explain(s: pr.Session, t: str) -> None:
     text = s.sql("EXPLAIN SELECT cat, COUNT(*) FROM db.t WHERE cat = 'a' GROUP BY cat")
     assert isinstance(text, str) and "db.t" in text
     analyzed = s.sql("EXPLAIN ANALYZE SELECT COUNT(*) FROM db.t")
-    assert "== Execution ==" in analyzed
+    assert "== Execution profile ==" in analyzed
 
 
 def test_unsupported_statements(s: pr.Session, t: str) -> None:
@@ -339,10 +339,9 @@ def test_insert_overwrite_dynamic_partition(s: pr.Session, t: str) -> None:
     out = rows(s)
     # only (cat='b', month) partitions present in the new rows are replaced
     replaced = BASE.filter(pl.col("id").is_in([1, 4]))
-    keys = replaced.select("cat", pl.col("ts").dt.month_start()).unique()
-    kept = BASE.join(
-        keys, left_on=["cat", pl.col("ts").dt.month_start()], right_on=["cat", "ts"], how="anti"
-    )
+    month = pl.col("ts").dt.truncate("1mo")  # month_start() keeps the time of day
+    keys = replaced.select("cat", month).unique()
+    kept = BASE.join(keys, left_on=["cat", month], right_on=["cat", "ts"], how="anti")
     assert_frame_equal(out, pl.concat([kept, replaced]).sort("id"))
 
 

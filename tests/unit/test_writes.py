@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import polars as pl
 import pytest
@@ -27,6 +29,11 @@ BASE = pl.DataFrame(
         "note": [None if i % 5 else f"n{i}" for i in range(120)],
     }
 )
+
+
+def local_path(uri: str) -> str:
+    """file:// URI → local path (file:///E:/x on Windows, file:///tmp/x on Linux)."""
+    return url2pathname(urlparse(uri).path)
 
 
 @pytest.fixture
@@ -128,7 +135,7 @@ def test_writer_partitions_and_sorts(cat: SqlCatalog) -> None:
     assert all("/cat=" in f.file_path and "00007-" in f.file_path for f in files)
     assert sum(f.record_count for f in files) == 120
     assert {f.spec_id for f in files} == {0}
-    one = pl.read_parquet(files[0].file_path.replace("file:///", ""))
+    one = pl.read_parquet(local_path(files[0].file_path))
     assert one["amount"].to_list() == sorted(one["amount"].to_list(), reverse=True)
 
 
@@ -308,15 +315,11 @@ def test_concurrent_modification_detected_and_cleaned(
             raise CommitFailedException("simulated conflict")
         return original(self)
 
-    before = {
-        p.name for p in Path(t.table.metadata.location.replace("file:///", "")).rglob("*.parquet")
-    }
+    before = {p.name for p in Path(local_path(t.table.metadata.location)).rglob("*.parquet")}
     monkeypatch.setattr(Transaction, "commit_transaction", conflict)
     with pytest.raises(ConcurrentModificationError):
         t.update({"amount": 0.0}, where=col("id") < 10)
-    after = {
-        p.name for p in Path(t.table.metadata.location.replace("file:///", "")).rglob("*.parquet")
-    }
+    after = {p.name for p in Path(local_path(t.table.metadata.location)).rglob("*.parquet")}
     new_files = after - before
     # only the concurrent delete's files remain; our rewritten files were cleaned up
     assert all("-r." not in n.split("-")[-1] for n in new_files)

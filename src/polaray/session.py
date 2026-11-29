@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import time
+from collections import deque
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -12,9 +14,12 @@ import pyarrow as pa
 from polaray.api.frame import DistFrame
 from polaray.config import PolarayConfig, load_config
 from polaray.errors import PlanningError
-from polaray.execution.local import ExecutionResult, LocalExecutor
+from polaray.execution.local import ExecutionResult, LocalExecutor, new_query_id, now_iso
 from polaray.iceberg.snapshots import AsOf
+from polaray.observability import metrics, tracing
 from polaray.observability.logging import configure_logging, get_logger
+from polaray.observability.metrics import MetricsRegistry
+from polaray.observability.profiler import QueryProfile
 from polaray.optimizer.optimizer import optimize
 from polaray.plan import logical as lp
 
@@ -51,8 +56,13 @@ class Session:
         self._ray: RayExecutor | None = None
         self.views: dict[str, DistFrame] = {}
         self.current_namespace: str | None = None
+        obs = self.config.observability
+        #: profiles of the most recent queries (newest last)
+        self.history: deque[QueryProfile] = deque(maxlen=obs.history_size)
+        # process-wide switches (the most recently created session's config wins)
+        metrics.registry.enabled = obs.metrics
+        tracing.configure(obs.tracing)
         if configure_logs:
-            obs = self.config.observability
             configure_logging(obs.log_level, obs.log_format)
 
     @classmethod
@@ -208,10 +218,70 @@ class Session:
         raise PlanningError(f"unknown engine {chosen!r} (expected 'local' or 'ray')")
 
     def execute(
-        self, plan: lp.LogicalPlan, *, optimize: bool = True, engine: Engine | None = None
+        self,
+        plan: lp.LogicalPlan,
+        *,
+        optimize: bool = True,
+        engine: Engine | None = None,
+        profile: bool = False,
     ) -> ExecutionResult:
-        logical = self.optimize(plan) if optimize else plan
-        return self._executor(engine).execute(logical)
+        """Optimize and run ``plan``. ``profile=True`` adds per-operator statistics.
+
+        Every run is recorded: its :class:`QueryProfile` goes to :attr:`history` and the
+        metrics registry (and to OpenTelemetry when tracing is on).
+        """
+        executor = self._executor(engine)
+        t0 = time.perf_counter()
+        started = now_iso()
+        with tracing.span("polaray.query", **{"polaray.engine": executor.name}) as sp:
+            try:
+                logical = self.optimize(plan) if optimize else plan
+                optimizer_seconds = time.perf_counter() - t0
+                result = executor.execute(logical, profile=profile)
+            except Exception as e:
+                failed = QueryProfile(
+                    query_id=new_query_id(),
+                    engine=executor.name,
+                    status="failed",
+                    error=f"{type(e).__name__}: {e}"[:500],
+                    started_at=started,
+                    wall_seconds=time.perf_counter() - t0,
+                    profile_mode=profile,
+                )
+                self._record(failed, sp)
+                raise
+            qp = result.query_profile
+            if qp is not None:
+                qp.planning_seconds += optimizer_seconds
+                qp.wall_seconds = time.perf_counter() - t0
+                self._record(qp, sp)
+                tracing.record_stages(qp)
+        return result
+
+    def _record(self, profile: QueryProfile, sp: Any) -> None:
+        self.history.append(profile)
+        metrics.record_query(profile)
+        tracing.set_attributes(
+            sp,
+            {
+                "polaray.query_id": profile.query_id,
+                "polaray.status": profile.status,
+                "polaray.rows_out": profile.rows_out,
+                "polaray.tasks": profile.tasks,
+                "polaray.oom_retries": profile.oom_retries,
+                "polaray.error": profile.error,
+            },
+        )
+
+    @property
+    def last_profile(self) -> QueryProfile | None:
+        """Profile of the most recent query (``None`` before the first one)."""
+        return self.history[-1] if self.history else None
+
+    @property
+    def metrics(self) -> MetricsRegistry:
+        """The process-wide metrics registry (``snapshot()``, ``to_prometheus()``)."""
+        return metrics.registry
 
     def iter_batches(
         self, plan: lp.LogicalPlan, *, engine: Engine | None = None

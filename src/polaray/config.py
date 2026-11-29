@@ -83,6 +83,12 @@ class RaySettings(BaseModel):
     object_store_memory_bytes: int | None = None
     runtime_env: dict[str, Any] = Field(default_factory=dict)
     include_dashboard: bool = False
+    #: local clusters only: directory for object-store spilling (Ray default: temp dir)
+    spill_dir: str | None = None
+    #: local clusters only: node memory fraction at which Ray's memory monitor kills tasks
+    memory_usage_threshold: float | None = Field(default=None, gt=0, le=1)
+    #: local clusters only: port of the Prometheus metrics endpoint (Ray default: random)
+    metrics_export_port: int | None = Field(default=None, ge=1, le=65535)
 
 
 class ExecutionSettings(BaseModel):
@@ -93,7 +99,8 @@ class ExecutionSettings(BaseModel):
     #: partitions for in-memory sources on Ray (None → cluster CPU count)
     default_partitions: int | None = Field(default=None, ge=1)
     #: TESTING ONLY: "crash:<dir>" / "oserror:<dir>" makes the first task of the first stage
-    #: fail once (marker file in <dir>) to exercise retries
+    #: fail once (marker file in <dir>) to exercise retries; "oom_rows:<n>" makes every task
+    #: whose input has more than n rows raise MemoryError (exercises OOM split-and-retry)
     fault_injection: str | None = None
     target_split_bytes: int = 128 * MiB
     open_file_cost_bytes: int = 4 * MiB
@@ -103,6 +110,19 @@ class ExecutionSettings(BaseModel):
     broadcast_threshold_bytes: int = 64 * MiB
     max_task_retries: int = 3
     max_collect_bytes: int = 2048 * MiB
+    # ---- memory management (Phase 7)
+    #: Polars engine inside tasks / the local pipeline: "auto" switches to streaming for inputs
+    #: of at least streaming_threshold_bytes
+    polars_engine: Literal["auto", "in-memory", "streaming"] = "auto"
+    streaming_threshold_bytes: int = Field(default=512 * MiB, ge=1)
+    #: "auto": each Ray task requests memory = estimated input x operator multiplier (clamped)
+    task_memory: Literal["auto", "off"] = "auto"
+    task_memory_min_bytes: int = Field(default=32 * MiB, ge=1)
+    task_memory_max_fraction: float = Field(default=0.5, gt=0, le=1)
+    #: max unfinished tasks per stage (None → 2 x cluster parallelism); bounds object-store use
+    max_inflight_tasks: int | None = Field(default=None, ge=1)
+    #: re-run a query that ran out of memory with half-size partitions, up to this many times
+    oom_retries: int = Field(default=2, ge=0)
 
     @field_validator("shuffle_partitions")
     @classmethod
@@ -126,6 +146,8 @@ class ObservabilitySettings(BaseModel):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     metrics: bool = True
     tracing: bool = False
+    #: profiles of the most recent queries kept on the session (``Session.history``)
+    history_size: int = Field(default=50, ge=0)
 
 
 class PolarayConfig(BaseSettings):

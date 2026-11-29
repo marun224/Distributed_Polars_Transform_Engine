@@ -200,6 +200,30 @@ Python/package/test commands run inside the project venv (`.\.venv\Scripts\Activ
 | 137 | `python -m pytest tests/integration/test_sql_live.py::test_sql_matches_api_with_pushdowns tests/integration/test_sql_live.py::test_sql_window_and_join_on_taxi tests/integration/test_api_nyc.py tests/integration/test_scan_nyc.py tests/integration/test_connectivity.py -q` | Live read tests on the REST catalog — **16 passed** |
 | 138 | `python <scratchpad>/unpartitioned_dml.py` (venv active) | Reviewed INSERT PARTITION / DML IN-subquery / COMMENT paths on an unpartitioned table — passed |
 | 139 | `git add -A` ; `git commit -F <message file>` (venv active) | Commit review fixes + docs/ move (user asked to commit before the blocked tests could be re-run) |
+| 140 | `git push origin main` | Push Phase 6 + review (`443b795..a5afddd`) to GitHub (user approved) |
+
+## 2026-11-29 — Phase 7: profiling, metrics, memory management
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 141 | `python -c "import pyiceberg_core"` ; `python -c "import ray; ray.init(num_cpus=1)"` ; `docker ps` (venv active) | Still blocked by Smart App Control (both); catalog containers up → user chose "build now, verify Ray later" |
+| 142 | `.venv/Scripts/python.exe -c "<Polars profile / engine / collect signature probe>"` | Polars 2.2 has no `LazyFrame.profile()`; `collect(engine="streaming")` available |
+| 143 | `.venv/Scripts/python.exe -c "<ray.init / ray.util.metrics signature probe>"` | `_metrics_export_port`, `_system_config` exist; `Counter(name, description, tag_keys)` |
+| 144 | `python <scratchpad>/patch_tasks.py <repo>` ; `patch_local.py` ; `patch_ray.py` ; `patch_session.py` ; `patch_docs7.py` | Apply Phase 7 changes (scripted multi-hunk edits) |
+| 145 | `python -m uv add --optional otel "opentelemetry-sdk>=1.28" "opentelemetry-api>=1.28"` ; `python -m uv add --dev "opentelemetry-sdk>=1.28"` | OpenTelemetry for tracing tests (already installed via Ray; first run briefly lowered the floor to 1.27, restored) |
+| 146 | `python -m ruff format/check src tests scripts` ; `python -m ty check src tests scripts` | Lint / type-check (iterated) — clean |
+| 147 | `python -m pytest tests/unit/test_observability.py tests/unit/test_memory.py -q -p no:cacheprovider` | New tests (iterated: filter pushed into scan; in-process node-id lookup started Ray) — 13 + 14 passed |
+| 148 | `python -m pytest tests/unit -q -p no:cacheprovider --deselect <4 partitioned-write files>` | 398 passed |
+| 149 | `python -m pytest tests/integration/test_profile_live.py::test_local_profile_on_taxi <live read tests> -q -p no:cacheprovider` | 17 passed (live REST catalog + MinIO) |
+| 150 | `python scripts/phase7_demo.py --engine local` (`PYTHONIOENCODING=utf-8`) | Demo on the local engine (iterated: optimizer time, exact counter values) |
+| 151 | `.\.venv\Scripts\python.exe -c "import pyiceberg_core"` ; `... -c "import ray; ray.init(num_cpus=1)"` ; `docker ps` | Still blocked by Smart App Control → user chose to verify in a Linux container |
+| 152 | `docker run --rm --shm-size=2g -v "${PWD}:/work" -v polaray-venv:/venv -v polaray-uv-cache:/root/.cache/uv -e POLARAY_CATALOG__URI=http://host.docker.internal:8182 -e POLARAY_S3__ENDPOINT=http://host.docker.internal:9100 python:3.12-bookworm bash <run script> python -m pytest tests/unit tests/distributed -q -p no:cacheprovider` | Container venv (`uv sync --frozen --all-extras` into a volume): 338 failed — Ray's Linux Arrow serializer rejects `string_view` blocks; 2 Windows-only test assumptions |
+| 153 | `.venv/Scripts/python.exe -c "<pickle size of a sliced string_view vs large_string table>"` | 1k-row slice of a 1M-row frame: 18 MB (view) vs 34 KB (`large_string`) → blocks use `CompatLevel.oldest()` |
+| 154 | same `docker run ...` (unit + distributed) | 810 passed |
+| 155 | same `docker run ...` `pytest tests/integration` + `python scripts/phase7_demo.py --engine ray` | 24 passed; demo OOM step failed: a scan split is one 736k-row Parquet row group → OOM retry made no progress |
+| 156 | `python <scratchpad>/patch_oom.py` ; `patch_demo7.py` ; `patch_docs7b.py` | OOM retry stops when re-planning gives the same tasks (+ test); demo OOM step on an in-memory frame; Ray start excluded from planning time; docs |
+| 157 | `python -m ruff format/check src tests scripts` ; `python -m ty check src tests scripts` | Clean |
+| 158 | `docker run ... bash scripts/linux_test.sh python -m pytest tests/unit tests/distributed tests/integration -q -p no:cacheprovider` (+ `test_connectivity.py` re-run) | 831 passed + 4 transient REST disconnects in one fixture → 5/5 on re-run; `phase7_demo.py --engine ray` OK (OOM retry 4 → 8 tasks) |
 
 ### Re-run checks
 ```powershell
@@ -213,5 +237,11 @@ uv run python scripts/phase3_demo.py
 uv run python scripts/phase4_demo.py
 uv run python scripts/phase5_demo.py --engine ray
 uv run python scripts/phase6_demo.py --engine ray
+uv run python scripts/phase7_demo.py --engine ray
 uv run python benchmarks/taxi_bench.py --months 1
+```
+
+Linux container (Windows hosts where Smart App Control blocks Ray / pyiceberg-core):
+```powershell
+docker run --rm --shm-size=2g -v "${PWD}:/work" -v polaray-venv:/venv -v polaray-uv-cache:/root/.cache/uv -e POLARAY_CATALOG__URI=http://host.docker.internal:8182 -e POLARAY_S3__ENDPOINT=http://host.docker.internal:9100 python:3.12-bookworm bash /work/scripts/linux_test.sh
 ```

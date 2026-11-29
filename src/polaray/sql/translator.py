@@ -979,8 +979,8 @@ class SqlTranslator:
         frame = self.query(cast(exp.Expression, sqlglot.parse_one(m.group(2), read=DIALECT)), {})
         text = frame.explain(iceberg=True)
         if mode == "ANALYZE":
-            res = frame.execute()
-            text += "\n\n== Execution ==\n" + res.profile()
+            res = frame.execute(profile=True)
+            text += "\n\n== Execution profile ==\n" + res.profile()
         return text
 
     def _show(self, sql: str) -> DistFrame:

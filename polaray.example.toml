@@ -14,6 +14,9 @@ path_style_access = true
 [ray]
 # address = "auto"
 namespace = "polaray"
+# spill_dir = "/mnt/spill"            # local clusters: object-store spilling directory
+# memory_usage_threshold = 0.95       # local clusters: Ray memory monitor kill threshold
+# metrics_export_port = 8080          # local clusters: Prometheus endpoint of Ray's metrics agent
 
 [execution]
 target_split_bytes = 134217728       # 128 MiB
@@ -21,6 +24,15 @@ target_partition_bytes = 268435456   # 256 MiB
 shuffle_partitions = "auto"
 broadcast_threshold_bytes = 67108864 # 64 MiB
 max_task_retries = 3
+max_collect_bytes = 2147483648       # 2 GiB pulled to the driver at most
+# memory management
+polars_engine = "auto"               # "auto" | "in-memory" | "streaming"
+streaming_threshold_bytes = 536870912 # 512 MiB: auto switches to Polars' streaming engine
+task_memory = "auto"                 # Ray memory request per task = estimate x multiplier
+task_memory_min_bytes = 33554432     # 32 MiB
+task_memory_max_fraction = 0.5       # of the smallest node's memory
+# max_inflight_tasks = 16            # per stage (default 2 x parallelism)
+oom_retries = 2                      # re-run with half-size partitions after an OOM
 
 [write]
 target_file_size_bytes = 536870912   # 512 MiB
@@ -31,3 +43,5 @@ commit_retries = 4
 log_format = "console"
 log_level = "INFO"
 metrics = true
+tracing = false                      # OpenTelemetry spans (pip install polaray[otel])
+history_size = 50                    # query profiles kept on the session

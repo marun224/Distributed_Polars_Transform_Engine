@@ -313,7 +313,8 @@ def test_temp_views_explain_describe_show(s: pr.Session) -> None:
     text = s.sql("EXPLAIN SELECT id FROM ok_orders WHERE amount > 90")
     assert isinstance(text, str) and "filter=" in text
     analyzed = s.sql("EXPLAIN ANALYZE SELECT COUNT(*) FROM ok_orders")
-    assert "== Execution ==" in analyzed and "engine=local" in analyzed
+    assert "== Execution profile ==" in analyzed and "engine=local" in analyzed
+    assert "op Aggregate" in analyzed  # per-operator rows/time (profile mode)
     desc = s.sql("DESCRIBE ok_orders").collect()
     assert desc["col_name"].to_list() == ["id", "amount"]
     assert "ok_orders" in s.sql("SHOW VIEWS").collect()["view"].to_list()

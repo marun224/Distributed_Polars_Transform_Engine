@@ -141,10 +141,28 @@ Last updated: 2026-11-28 (Phase 5 complete)
 - [-] Persistent (catalog) views — temp views only
 - [-] `ALTER TABLE` (schema / partition evolution) — tied to the deferred evolution API (Phase 5)
 
-## Phase 7 — Profiling, metrics, memory management
-- [ ] EXPLAIN ANALYZE / QueryProfile (text/JSON/HTML)
-- [ ] Prometheus metrics, optional OTel
-- [ ] Memory budgets, backpressure, streaming engine, OOM split-retry, max_collect_bytes
+## Phase 7 — Profiling, metrics, memory management ✅ (2026-11-29)
+Built while Windows Smart App Control blocks `raylet.exe` and `pyiceberg_core_rust.pyd`; Ray / partitioned-write / live checks then run in a Linux container (`scripts/linux_test.sh`, user's choice) — which also surfaced the Linux-only Arrow serialization bug below.
+- [x] `observability/profiler.py` — `QueryProfile` (query / scans / stages / operators): wall + planning time, rows/bytes, tasks, shuffle bytes, per-stage wall (first task start → last task end), task-time sum/max/median, skew (max/median), peak task bytes, Polars engine per stage, OOM retries; `render()` text tree, `to_dict()`/`to_json()`, `_repr_html_()` (escaped)
+- [x] Profile mode (`collect(profile=True)`, `DistFrame.profile()`, `execute(profile=True)`, `EXPLAIN ANALYZE`): each operator materialized on its own → exclusive time + rows in/out per operator (local: every logical node; Ray: per fused op in every task, aggregated per stage; joins' template op first). Polars 2.2 has no `LazyFrame.profile()` (its "monitoring" reports to Polars Cloud → not used)
+- [x] Every query recorded: `ExecutionResult.query_profile`, `Session.history` (last `history_size`), `Session.last_profile`; failed queries recorded with status/error
+- [x] `observability/metrics.py` — process registry (counters + histograms, label validation, `snapshot()`, `value()`, `to_prometheus()` text format with escaping and exact values), mirrored to `ray.util.metrics` when Ray is up (never breaks a query): queries, query/stage durations, tasks, OOM retries, bytes/rows read, files pruned (partition/metrics), shuffle bytes, commits/commit retries, files/records/bytes written; `observability.metrics=false` disables
+- [x] `observability/tracing.py` — optional OpenTelemetry (`otel` extra; off by default): `polaray.query` span + post-hoc `polaray.stage` spans with real timestamps
+- [x] `memory/budget.py` — size estimates (scan bytes x decompression factor, frame sizes, inherited downstream), Polars engine choice (`polars_engine`, `streaming_threshold_bytes`; local pipeline and every Ray task), Ray `memory` request per task (estimate x operator multiplier, floor, cap at a fraction of the smallest node), OOM classification, `smaller_partitions()`
+- [x] Ray executor: per-stage in-flight cap (`max_inflight_tasks`, default 2 x parallelism) via `ray.wait`; memory requests on every task; OOM → re-plan with half-size partitions and re-run (`oom_retries`, recorded in the profile + metric); `ExecutionError.oom`; testing hook `fault_injection="oom_rows:<n>"`
+- [x] OOM retry stops early when re-planning gives the same tasks (scan splits cannot go below one Parquet row group — the taxi files have ~736k-row row groups), with that reason in the error
+- [x] Ray startup no longer counted as planning time in profiles
+- [x] Ray runtime: `spill_dir`, `memory_usage_threshold`, `metrics_export_port` for local clusters; `max_collect_bytes` (existing) documented in `polaray.example.toml`
+- [x] Fix: task bodies asked Ray for the node id even outside Ray, which tried to start Ray (60 s stall when run in-process)
+- [x] Fix (since Phase 3, Linux only): Ray blocks were Arrow with view types (`string_view`), which Ray's Linux Arrow serializer rejects (tests raise; outside tests it silently falls back to IPC with a warning per block) — and a view-typed slice still references its parent's whole string buffers (1k-row slice of a 1M-row frame pickled 18 MB vs 34 KB). Blocks now use `CompatLevel.oldest()` (`large_string`), ~8 ms per 1M strings
+- [x] Test fixes found on Linux: `test_writes` file-URI → path helper (`file:///tmp/...`); dynamic-partition test expectation (`dt.month_start()` keeps the time of day → `dt.truncate("1mo")`)
+- [x] Tests: `tests/unit/test_observability.py` (13), `tests/unit/test_memory.py` (14); `tests/distributed/test_observability_ray.py` (10: profile of join+agg with per-operator stats, OOM split-and-retry, retry limit, no-progress stop, backpressure ordering, memory requests, streaming on Ray, Ray metrics mirror, Prometheus endpoint); `tests/integration/test_profile_live.py` (local + Ray on the taxi table); `scripts/phase7_demo.py`
+- [x] Verified: ruff/ty clean; Windows: 398 unit tests (excl. partitioned-write files); Linux container: full suite 836 (unit + distributed + integration incl. live writes and the Phase 7 exit criteria: per-operator join+agg profile, OOM split-and-retry, Prometheus endpoint) — one run had a transient REST-catalog disconnect in `test_connectivity`, passed on re-run; `phase7_demo.py --engine ray` end to end
+- [x] `scripts/linux_test.sh` — run tests / demos in a `python:3.12` container with the project venv in a docker volume
+- [-] Per-operator stats need profile mode (Polars no longer exposes node timings); spill bytes not reported (Ray exposes them only via internal APIs)
+- [-] OOM recovery re-runs the whole query (not just the failed task) — simple and correct for every stage type; task-level split is a Phase 9 refinement
+- [-] Sub-row-group scan splits (row ranges inside one Parquet row group) so OOM retry can shrink scans of files with huge row groups — Phase 9
+- [-] Query history persistence to an Iceberg table (`polaray_system.query_log`) — later, as planned
 
 ## Phase 8 — Kubernetes / KubeRay
 - [ ] Install kind + helm; create kind cluster `polaray`

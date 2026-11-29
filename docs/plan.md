@@ -1,6 +1,6 @@
 # Distributed Polars Transform Engine — Implementation Plan
 
-> Status: **v1.0 — decisions confirmed (§15)**. Phase 0 ✅ · Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ · Phase 5 ✅ · Phase 6 ✅ (awaiting review) · next: Phase 7.
+> Status: **v1.0 — decisions confirmed (§15)**. Phase 0 ✅ · Phase 1 ✅ · Phase 2 ✅ · Phase 3 ✅ · Phase 4 ✅ · Phase 5 ✅ · Phase 6 ✅ · Phase 7 ✅ · next: Phase 8.
 > Name: **`polaray`** (Polars + Ray), Apache-2.0. "Polaris" is deliberately avoided because Apache Polaris is itself an Iceberg catalog.
 
 ---
@@ -459,6 +459,7 @@ Each phase ends with: tests green, `TRACKER.md` updated (completed/deferred), `C
 - Prometheus metrics via `ray.util.metrics`; optional OpenTelemetry spans.
 - Memory: size-based task resource requests, backpressure, streaming engine selection, OOM → split-and-retry, `max_collect_bytes`, spill config.
 - **Exit**: profile of a join+agg query shows per-operator stats; metrics visible on Ray dashboard/Prometheus; OOM-retry test passes.
+- **Done (2026-11-29)**: `observability/profiler.py`, `metrics.py`, `tracing.py`, `memory/budget.py`, executor changes; exit criteria verified in a Linux container (Windows Smart App Control blocks Ray here). Per-operator stats come from profile mode (Polars 2.2 dropped `LazyFrame.profile()`); OOM recovery re-runs the query with half-size partitions and stops when the tasks cannot shrink. Also fixed Ray block serialization on Linux (view-typed Arrow → `large_string`).
 
 ### Phase 8 — Kubernetes / KubeRay deployment *(medium)*
 - Dockerfile (multi-stage, uv), image build, kind cluster config, KubeRay operator install (Helm), `RayCluster` (autoscaling worker group), `RayJob` for ETL, Secrets/ConfigMaps, object-store `/dev/shm`, spill volume.

@@ -26,7 +26,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-otel = ["opentelemetry-sdk>=1.28", "opentelemetry-api>=1.28"]
+otel = [
+    "opentelemetry-sdk>=1.28",
+    "opentelemetry-api>=1.28",
+]
 
 [project.scripts]
 polaray = "polaray.cli:app"
@@ -42,6 +45,7 @@ dev = [
     "pre-commit>=4.0",
     "ty>=0.0.112",
     "sqlalchemy>=2.0",
+    "opentelemetry-sdk>=1.28",
 ]
 notebook = [
     "ipykernel>=6.29",

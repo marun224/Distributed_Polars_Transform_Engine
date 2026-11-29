@@ -308,3 +308,59 @@ def test_merge_source_reads_target(s: pr.Session, t: str) -> None:
     out = rows(s)
     assert_frame_equal(out.filter(pl.col("id") != 900), expected)
     assert out.filter(pl.col("id") == 900).row(0) == (900, None, None, 1.0, None)
+
+
+# ---------------------------------------------------------------- review fixes
+def test_insert_overwrite_static_partition_replaces_only_that_partition(
+    s: pr.Session, t: str
+) -> None:
+    # regression: the PARTITION clause used to be ignored → the whole table was replaced
+    s.sql(
+        "INSERT OVERWRITE db.t PARTITION (cat = 'a') "
+        "SELECT id + 1000, ts, amount, note FROM base WHERE cat = 'a' AND id < 9"
+    )
+    out = rows(s)
+    assert_frame_equal(out.filter(pl.col("cat") != "a"), BASE.filter(pl.col("cat") != "a"))
+    new_a = BASE.filter((pl.col("cat") == "a") & (pl.col("id") < 9)).with_columns(
+        pl.col("id") + 1000
+    )
+    assert_frame_equal(out.filter(pl.col("cat") == "a"), new_a)
+
+
+def test_insert_into_static_partition_and_arity(s: pr.Session, t: str) -> None:
+    s.sql("INSERT INTO db.t PARTITION (cat = 'z') VALUES (700, NULL, 1.0, 'p')")
+    assert rows(s).filter(pl.col("id") == 700).row(0) == (700, "z", None, 1.0, "p")
+    with pytest.raises(PlanningError, match="column"):  # cat comes from the clause
+        s.sql("INSERT INTO db.t PARTITION (cat = 'z') SELECT * FROM base")
+
+
+def test_insert_overwrite_dynamic_partition(s: pr.Session, t: str) -> None:
+    s.sql("INSERT OVERWRITE db.t PARTITION (cat) SELECT * FROM base WHERE id IN (1, 4)")
+    out = rows(s)
+    # only (cat='b', month) partitions present in the new rows are replaced
+    replaced = BASE.filter(pl.col("id").is_in([1, 4]))
+    keys = replaced.select("cat", pl.col("ts").dt.month_start()).unique()
+    kept = BASE.join(
+        keys, left_on=["cat", pl.col("ts").dt.month_start()], right_on=["cat", "ts"], how="anti"
+    )
+    assert_frame_equal(out, pl.concat([kept, replaced]).sort("id"))
+
+
+def test_delete_and_update_with_in_subquery(s: pr.Session, t: str) -> None:
+    s.register("bad", pl.DataFrame({"id": [1, 2, 3, None]}))
+    s.sql("DELETE FROM db.t WHERE id IN (SELECT id FROM bad WHERE id IS NOT NULL)")
+    assert rows(s)["id"].to_list()[:3] == [0, 4, 5]
+    s.sql("UPDATE db.t SET amount = 0 WHERE id IN (SELECT id + 4 FROM bad)")
+    assert rows(s).filter(pl.col("id").is_in([5, 6, 7]))["amount"].to_list() == [0.0] * 3
+    s.sql("DELETE FROM db.t WHERE id NOT IN (SELECT id FROM bad)")  # NULL in set → no match
+    assert rows(s).height == 57
+
+
+def test_create_table_options(s: pr.Session) -> None:
+    s.sql("CREATE TABLE db.c (a INT) USING iceberg COMMENT 'demo table'")
+    assert s.catalog.load_table("db.c").properties["comment"] == "demo table"
+    with pytest.raises(PlanningError, match="LOCATION"):
+        s.sql("CREATE TABLE db.l (a INT) USING iceberg LOCATION 'file:///elsewhere'")
+    with pytest.raises(PlanningError, match="column list"):
+        s.sql("CREATE TABLE db.x (a INT) AS SELECT 1 AS a")
+    assert not s.table_exists("db.l") and not s.table_exists("db.x")

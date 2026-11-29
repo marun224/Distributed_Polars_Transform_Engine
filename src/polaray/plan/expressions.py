@@ -359,8 +359,13 @@ class Expr:
     def abs(self) -> Expr:
         return FunctionCall("abs", (self,))
 
-    def round(self, decimals: int = 0) -> Expr:
-        return FunctionCall("round", (self,), (("decimals", decimals),))
+    def round(self, decimals: int = 0, mode: builtins.str | None = None) -> Expr:
+        """Round to ``decimals``; ``mode`` as in Polars (default half-to-even;
+        ``"half_away_from_zero"`` is SQL/Spark ``ROUND``)."""
+        params: tuple[tuple[builtins.str, Any], ...] = (("decimals", decimals),)
+        if mode is not None:
+            params += (("mode", mode),)
+        return FunctionCall("round", (self,), params)
 
     def floor(self) -> Expr:
         return FunctionCall("floor", (self,))
@@ -397,6 +402,10 @@ class Expr:
 
     def fill_nan(self, value: Any) -> Expr:
         return FunctionCall("fill_nan", (self, _to_expr(value)))
+
+    def forward_fill(self) -> Expr:
+        """Replace NULLs with the last non-NULL value before them (row order)."""
+        return FunctionCall("forward_fill", (self,))
 
     # ----------------------------------------------------------------- window / row-dependent
     def over(
@@ -523,6 +532,12 @@ class StringNamespace:
 
     def strip_chars(self, characters: builtins.str | None = None) -> Expr:
         return self._call("strip_chars", characters=characters)
+
+    def strip_chars_start(self, characters: builtins.str | None = None) -> Expr:
+        return self._call("strip_chars_start", characters=characters)
+
+    def strip_chars_end(self, characters: builtins.str | None = None) -> Expr:
+        return self._call("strip_chars_end", characters=characters)
 
     def slice(self, offset: int, length: int | None = None) -> Expr:
         return self._call("slice", offset=offset, length=length)

@@ -8,6 +8,7 @@ Aggregate functions are routed through an :class:`AggContext` while translating 
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -96,21 +97,40 @@ def literal_value(node: exp.Expression) -> Any:
     raise PlanningError(f"expected a literal, got {node.sql(dialect='spark')}")
 
 
-def like_to_expr(subject: ir.Expr, pattern: str) -> ir.Expr:
-    """SQL LIKE → prefix/suffix/contains fast paths, else an anchored regex."""
-    if "_" not in pattern:
-        core = pattern.strip("%")
-        if "%" not in core:
-            starts, ends = pattern.startswith("%"), pattern.endswith("%")
-            if starts and ends:
-                return subject.str.contains(core)
-            if ends:
-                return subject.str.starts_with(core)
-            if starts:
-                return subject.str.ends_with(core)
-            return subject == core
-    regex = "".join(".*" if ch == "%" else "." if ch == "_" else re.escape(ch) for ch in pattern)
-    return subject.str.contains(f"^{regex}$", literal=False)
+def like_to_expr(subject: ir.Expr, pattern: str, escape: str = "\\") -> ir.Expr:
+    """SQL LIKE → prefix/suffix/contains fast paths, else an anchored regex.
+
+    ``%`` / ``_`` are wildcards unless preceded by ``escape`` (Spark's default: backslash).
+    """
+    tokens: list[tuple[bool, str]] = []  # (is_wildcard, char)
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == escape and i + 1 < len(pattern):
+            tokens.append((False, pattern[i + 1]))
+            i += 2
+            continue
+        tokens.append((ch in "%_", ch))
+        i += 1
+    lead = 0
+    while lead < len(tokens) and tokens[lead] == (True, "%"):
+        lead += 1
+    trail = len(tokens)
+    while trail > lead and tokens[trail - 1] == (True, "%"):
+        trail -= 1
+    core = tokens[lead:trail]
+    if not any(w for w, _ in core):
+        text = "".join(c for _, c in core)
+        starts, ends = lead > 0, trail < len(tokens)
+        if starts and ends:
+            return subject.str.contains(text)
+        if ends:
+            return subject.str.starts_with(text)
+        if starts:
+            return subject.str.ends_with(text)
+        return subject == text
+    regex = "".join((".*" if c == "%" else ".") if w else re.escape(c) for w, c in tokens)
+    return subject.str.contains(f"(?s)^{regex}$", literal=False)
 
 
 _TRUNC_UNITS = {
@@ -189,7 +209,9 @@ def _window_inner_args(node: exp.Window) -> list[exp.Expression]:
 
 
 # ----------------------------------------------------------------------------- translator
+_HELPER_IDS = itertools.count()  # unique names for hoisted window helper columns
 ScalarSubquery = Callable[[exp.Expression], ir.Expr]
+InSubquery = Callable[[exp.Expression], list[Any]]
 
 
 class ExprTranslator:
@@ -200,11 +222,16 @@ class ExprTranslator:
         agg: AggContext | None = None,
         scalar_subquery: ScalarSubquery | None = None,
         aliases: dict[str, ir.Expr] | None = None,
+        in_subquery: InSubquery | None = None,
     ) -> None:
         self.scope = scope
         self.agg = agg
         self.scalar_subquery = scalar_subquery
-        self.aliases = aliases or {}  # select-list aliases usable in ORDER BY / GROUP BY
+        self.in_subquery = in_subquery  # evaluates IN (subquery) to values (DML predicates)
+        self.aliases = aliases or {}  # lower-cased select-list aliases (HAVING)
+        #: helper columns that must be computed (stage by stage, via with_columns) before the
+        #: translated expressions are evaluated — see :meth:`_range_window`
+        self.prelude: list[dict[str, ir.Expr]] = []
 
     # ------------------------------------------------------------------ entry
     def __call__(self, node: exp.Expression) -> ir.Expr:
@@ -234,8 +261,12 @@ class ExprTranslator:
             raise PlanningError("'*' is only allowed in the select list or COUNT(*)")
         table = node.table or None
         name = node.name
-        if table is None and name in self.aliases and not self.scope.can_resolve(None, name):
-            return self.aliases[name]
+        if (
+            table is None
+            and name.lower() in self.aliases
+            and not self.scope.can_resolve(None, name)
+        ):
+            return self.aliases[name.lower()]
         return self.scope.resolve(table, name)
 
     def _Identifier(self, node: exp.Identifier) -> ir.Expr:
@@ -285,13 +316,28 @@ class ExprTranslator:
         return ~((a == b).fill_null(False) | (a.is_null() & b.is_null()))
 
     def _In(self, node: exp.In) -> ir.Expr:
-        if node.args.get("query") is not None:
-            raise PlanningError("IN (subquery) is only supported as a top-level WHERE condition")
         subject = self.tr(node.this)
         items = node.expressions
-        try:
-            return subject.is_in([literal_value(i) for i in items])
-        except PlanningError:
+        values: list[Any] | None
+        if node.args.get("query") is not None:
+            if self.in_subquery is None:
+                raise PlanningError(
+                    "IN (subquery) is only supported as a top-level WHERE condition"
+                )
+            values = self.in_subquery(node.args["query"])
+            if not values:
+                return ir.lit(False)
+        else:
+            try:
+                values = [literal_value(i) for i in items]
+            except PlanningError:
+                values = None
+        if values is not None:
+            hit = subject.is_in([v for v in values if v is not None])
+            if None in values:  # x IN (…, NULL) is TRUE or NULL — never FALSE
+                return ir.when(hit).then(ir.lit(True)).otherwise(ir.lit(None))
+            return hit
+        else:
             out: ir.Expr | None = None
             for i in items:
                 cond = subject == self.tr(i)
@@ -307,6 +353,24 @@ class ExprTranslator:
     def _ILike(self, node: exp.ILike) -> ir.Expr:
         pattern = str(literal_value(node.expression)).lower()
         return like_to_expr(self.tr(node.this).str.to_lowercase(), pattern)
+
+    def _Escape(self, node: exp.Escape) -> ir.Expr:  # x LIKE 'p' ESCAPE 'c'
+        like = node.this
+        if not isinstance(like, (exp.Like, exp.ILike)):
+            raise PlanningError(f"unsupported ESCAPE expression: {node.sql(dialect='spark')}")
+        esc = str(literal_value(node.expression))
+        if len(esc) != 1:
+            raise PlanningError("ESCAPE must be a single character")
+        subject = self.tr(like.this)
+        pattern = str(literal_value(like.expression))
+        if isinstance(like, exp.ILike):
+            subject, pattern = subject.str.to_lowercase(), pattern.lower()
+        out = like_to_expr(subject, pattern, esc)
+        return ~out if like.args.get("negate") else out
+
+    def _DPipe(self, node: exp.DPipe) -> ir.Expr:  # a || b (NULL if either side is NULL)
+        parts = (self.tr(node.this), self.tr(node.expression))
+        return ir.FunctionCall("concat_str", parts, (("separator", ""),))
 
     def _RegexpLike(self, node: exp.RegexpLike) -> ir.Expr:
         return self.tr(node.this).str.contains(str(literal_value(node.expression)), literal=False)
@@ -390,10 +454,14 @@ class ExprTranslator:
         order = node.args.get("order")
         order_exprs: list[ir.Expr] = []
         desc: list[bool] = []
+        nulls_last = False  # Spark: ASC → NULLS FIRST, DESC → NULLS LAST (first key decides)
         if order is not None:
-            for o in order.expressions:
+            for k, o in enumerate(order.expressions):
                 order_exprs.append(self.tr(o.this))
                 desc.append(bool(o.args.get("desc")))
+                if k == 0:
+                    nf = o.args.get("nulls_first")
+                    nulls_last = (not nf) if nf is not None else desc[0]
         spec = node.args.get("spec")
         fn = node.this
         fname = type(fn).__name__
@@ -414,6 +482,7 @@ class ExprTranslator:
                 *parts,
                 order_by=order_exprs if (ordered and order_exprs) else None,
                 descending=desc[0] if (ordered and desc) else False,
+                nulls_last=nulls_last if (ordered and order_exprs) else False,
             )
 
         if fname == "RowNumber":
@@ -423,7 +492,7 @@ class ExprTranslator:
                 raise PlanningError(f"{fname.upper()}() needs exactly one ORDER BY key")
             method = "min" if fname == "Rank" else "dense"
             ranked = order_exprs[0].rank(method, descending=desc[0])
-            return ranked.over(*parts) if parts else ranked
+            return (ranked.over(*parts) if parts else ranked).cast(pl.Int64)
         if fname in ("Lag", "Lead"):
             offset = node.this.args.get("offset")
             n = int(literal_value(offset)) if offset is not None else 1
@@ -440,19 +509,84 @@ class ExprTranslator:
             return over(ir.AggExpr("last", self.tr(fn.this)), ordered=False)
         if is_aggregate(fn):
             agg = self._aggregate(fn, register=False)
-            if order_exprs:
-                return over(self._framed(fn, agg, spec))
-            return over(agg, ordered=False)
+            if not order_exprs:
+                return over(agg, ordered=False)
+            framed = self._framed(fn, agg, spec)
+            kind = str(spec.args.get("kind") or "").upper() if spec is not None else "RANGE"
+            if kind == "ROWS":
+                return over(framed)
+            if spec is not None and str(spec.args.get("start") or "").upper() != "UNBOUNDED":
+                raise PlanningError("RANGE frames with offsets are not supported; use ROWS")
+            return self._range_window(agg, parts, order_exprs, desc[0], nulls_last)
         raise PlanningError(f"unsupported window function: {fn.sql(dialect='spark')}")
+
+    def _range_window(
+        self,
+        agg: ir.Expr,
+        parts: list[ir.Expr],
+        keys: list[ir.Expr],
+        descending: bool,
+        nulls_last: bool,
+    ) -> ir.Expr:
+        """``agg OVER (… ORDER BY keys)`` with Spark's default frame ``RANGE BETWEEN UNBOUNDED
+        PRECEDING AND CURRENT ROW``: peers (rows with equal keys) share one value.
+
+        Polars evaluates nested windows per outer group, so the work is hoisted into helper
+        columns computed in separate steps (:attr:`prelude`):
+
+        1. per peer group: the aggregate ``g``, and a marker on one representative row;
+        2. a running total of ``g`` over the representatives, in key order;
+        3. (the returned expression) the representative's running value, for every peer.
+        """
+        if isinstance(agg, ir.Cast):  # COUNT → BIGINT wrapper
+            inner = self._range_window(agg.operand, parts, keys, descending, nulls_last)
+            return inner.cast(agg.dtype)
+        if not isinstance(agg, ir.AggExpr) or agg.func not in (
+            "sum", "count", "len", "min", "max", "mean"
+        ):  # fmt: skip
+            raise PlanningError(f"unsupported ordered window aggregate {agg!r}")
+        operand = _per_row(agg.operand) if agg.operand is not None else None
+        n = next(_HELPER_IDS)
+        rep_col = f"__w{n}_rep"
+        peers = [*parts, *keys]
+        stage1: dict[str, ir.Expr] = {rep_col: ir.FunctionCall("row_number", ()).over(*peers) == 1}
+        stage2: dict[str, ir.Expr] = {}
+        is_rep = ir.col(rep_col)
+
+        def running(func: str, operand: ir.Expr | None, tag: str) -> ir.Expr:
+            g_col, run_col = f"__w{n}_{tag}g", f"__w{n}_{tag}run"
+            stage1[g_col] = ir.AggExpr(func, operand).over(*peers)
+            g = ir.col(g_col)
+            if func in ("min", "max"):
+                contrib = ir.when(is_rep).then(g).otherwise(ir.lit(None))
+                cum = (contrib.cum_min() if func == "min" else contrib.cum_max()).forward_fill()
+            else:
+                cum = ir.when(is_rep).then(g).otherwise(ir.lit(0)).cum_sum()
+            stage2[run_col] = cum.over(
+                *parts, order_by=keys, descending=descending, nulls_last=nulls_last
+            )
+            return ir.AggExpr("max", ir.when(is_rep).then(ir.col(run_col))).over(*peers)
+
+        if agg.func in ("sum", "mean"):  # NULL until the frame holds a non-NULL value
+            c = running("count", operand, "c")
+            total = running("sum", operand, "s")
+            value = total / c if agg.func == "mean" else total
+            out = ir.when(c > 0).then(value).otherwise(ir.lit(None))
+        else:
+            out = running(agg.func, operand, "")
+        self.prelude += [stage1, stage2]
+        return out
 
     def _framed(self, fn: exp.Expression, agg: ir.Expr, spec: exp.Expression | None) -> ir.Expr:
         """Ordered window aggregate → cumulative or rolling expression (ROWS frames)."""
+        if isinstance(agg, ir.Cast):  # COUNT → BIGINT wrapper
+            return self._framed(fn, agg.operand, spec).cast(agg.dtype)
         fname = type(fn).__name__
         if not isinstance(agg, ir.AggExpr) or agg.operand is None:
             if isinstance(agg, ir.AggExpr) and agg.func == "len":
                 return ir.FunctionCall("row_number", ())
             raise PlanningError(f"unsupported ordered window aggregate {fname}")
-        x = agg.operand
+        x = _per_row(agg.operand)
         start = spec.args.get("start") if spec is not None else "UNBOUNDED"
         end = spec.args.get("end") if spec is not None else "CURRENT ROW"
         start_s = (
@@ -462,13 +596,18 @@ class ExprTranslator:
         if str(end_s).upper() != "CURRENT ROW":
             raise PlanningError("window frames must end at CURRENT ROW")
         if str(start_s).upper() == "UNBOUNDED":
-            cum = {"sum": x.cum_sum, "count": x.cum_count, "min": x.cum_min, "max": x.cum_max}
+            # Polars leaves NULL rows NULL; Spark carries the running value past them
+            if agg.func == "count":
+                return x.cum_count()
+            cum = {"sum": x.cum_sum, "min": x.cum_min, "max": x.cum_max}
             if agg.func in cum:
-                return cum[agg.func]()
+                return cum[agg.func]().forward_fill()
             if agg.func == "mean":
-                return x.cum_sum() / x.cum_count()
+                return x.cum_sum().forward_fill() / x.cum_count()
             raise PlanningError(f"unsupported cumulative window aggregate {agg.func}")
         assert isinstance(start, exp.Expression)
+        if spec is not None and str(spec.args.get("kind") or "").upper() == "RANGE":
+            raise PlanningError("RANGE frames with offsets are not supported; use ROWS")
         n = int(literal_value(start)) + 1  # n PRECEDING .. CURRENT ROW
         rolling = {
             "sum": x.rolling_sum,
@@ -514,14 +653,13 @@ class ExprTranslator:
                     return (
                         ir.AggExpr("len")
                         if cond is None
-                        else ir.AggExpr("sum", cond.cast(pl.UInt32))
-                    )
+                        else ir.AggExpr("sum", cond.fill_null(False).cast(pl.Int64))
+                    ).cast(pl.Int64)
                 if isinstance(this, exp.Distinct):
-                    x = arg(this.expressions[0])
-                    return ir.AggExpr("n_unique", x) - (ir.AggExpr("null_count", x) > 0).cast(
-                        pl.UInt32
-                    )
-                return ir.AggExpr("count", arg(this))
+                    if len(this.expressions) != 1:
+                        raise PlanningError("COUNT(DISTINCT …) supports one expression")
+                    return _count_distinct(arg(this.expressions[0]))
+                return ir.AggExpr("count", arg(this)).cast(pl.Int64)
             case "Sum":
                 return ir.AggExpr("sum", arg(this))
             case "Avg":
@@ -569,10 +707,9 @@ class ExprTranslator:
                 c = self.tr(this if this is not None else node.expressions[0])
                 if cond is not None:
                     c = c & cond
-                return ir.AggExpr("sum", c.fill_null(False).cast(pl.UInt32))
+                return ir.AggExpr("sum", c.fill_null(False).cast(pl.Int64))
             case "ApproxDistinct":
-                x = arg(this)
-                return ir.AggExpr("n_unique", x) - (ir.AggExpr("null_count", x) > 0).cast(pl.UInt32)
+                return _count_distinct(arg(this))
         raise PlanningError(f"unsupported aggregate {node.sql(dialect='spark')}")
 
     # ------------------------------------------------------------------ functions
@@ -590,14 +727,24 @@ class ExprTranslator:
                 return a(node.this).str.to_uppercase()
             case "Length":
                 return a(node.this).str.len_chars()
-            case "Trim":
-                return a(node.this).str.strip_chars()
-            case "Substring":
+            case "Trim":  # TRIM([BOTH|LEADING|TRAILING] [chars FROM] s); Spark trims spaces
+                chars = node.args.get("expression")
+                c = str(literal_value(chars)) if chars is not None else " "
+                where = str(node.args.get("position") or "BOTH").upper()
+                x = a(node.this)
+                if where == "LEADING":
+                    return x.str.strip_chars_start(c)
+                if where == "TRAILING":
+                    return x.str.strip_chars_end(c)
+                return x.str.strip_chars(c)
+            case "Substring":  # 1-based; 0 acts as 1; negative counts from the end
                 start = node.args.get("start")
                 length = node.args.get("length")
                 pos = int(literal_value(start)) if start is not None else 1
                 ln = int(literal_value(length)) if length is not None else None
-                return a(node.this).str.slice(max(pos - 1, 0), ln)
+                if ln is not None and ln <= 0:
+                    return ir.when(a(node.this).is_null()).then(ir.lit(None)).otherwise(ir.lit(""))
+                return a(node.this).str.slice(pos - 1 if pos > 0 else pos, ln)
             case "Concat" | "SafeConcat" | "DPipe":
                 parts = (
                     [a(e) for e in node.expressions]
@@ -616,7 +763,8 @@ class ExprTranslator:
                 return a(node.this).abs()
             case "Round":
                 d = node.args.get("decimals")
-                return a(node.this).round(int(literal_value(d)) if d is not None else 0)
+                digits = int(literal_value(d)) if d is not None else 0
+                return a(node.this).round(digits, "half_away_from_zero")  # Spark HALF_UP
             case "Floor":
                 return a(node.this).floor()
             case "Ceil":
@@ -699,8 +847,12 @@ class ExprTranslator:
         name = str(node.this).lower()
         args = [self.tr(e) for e in node.expressions]
         match name, len(args):
-            case ("ltrim" | "rtrim" | "trim", 1):
-                return args[0].str.strip_chars()
+            case ("trim", 1):
+                return args[0].str.strip_chars(" ")
+            case ("ltrim", 1):
+                return args[0].str.strip_chars_start(" ")
+            case ("rtrim", 1):
+                return args[0].str.strip_chars_end(" ")
             case ("nvl" | "ifnull", 2):
                 return ir.FunctionCall("coalesce", tuple(args))
             case ("startswith", 2):
@@ -710,6 +862,19 @@ class ExprTranslator:
             case ("dayofweek", 1):
                 return (args[0].dt.weekday() % 7 + 1).cast(pl.Int32)
         raise PlanningError(f"unsupported SQL function: {node.sql(dialect='spark')}")
+
+
+def _per_row(x: ir.Expr) -> ir.Expr:
+    """Broadcast a literal (``SUM(1)``) to one value per row, so window ops see every row."""
+    if isinstance(x, ir.Literal):
+        return ir.when(ir.FunctionCall("row_number", ()) > 0).then(x).otherwise(ir.lit(None))
+    return x
+
+
+def _count_distinct(x: ir.Expr) -> ir.Expr:
+    """Distinct non-NULL values as BIGINT."""
+    n = ir.AggExpr("n_unique", x).cast(pl.Int64)
+    return n - (ir.AggExpr("null_count", x) > 0).cast(pl.Int64)
 
 
 def _java_to_strftime(fmt: str) -> str:
@@ -725,13 +890,31 @@ def _java_to_strftime(fmt: str) -> str:
     return fmt
 
 
+def _nonzero(divisor: ir.Expr, value: ir.Expr) -> ir.Expr:
+    """Spark (non-ANSI): division by zero yields NULL."""
+    return ir.when(divisor != 0).then(value).otherwise(ir.lit(None))
+
+
+def _remainder(a: ir.Expr, b: ir.Expr) -> ir.Expr:
+    """Truncated remainder (sign of the dividend), as Spark/Java ``%``; Polars' ``%`` floors."""
+    r = a % b
+    return ir.when((r != 0) & ((a < 0) != (b < 0))).then(r - b).otherwise(r)
+
+
+def _int_div(a: ir.Expr, b: ir.Expr) -> ir.Expr:
+    """``a DIV b``: quotient truncated toward zero as BIGINT (Polars' ``//`` floors)."""
+    a, b = a.cast(pl.Int64, strict=False), b.cast(pl.Int64, strict=False)
+    q = a // b
+    return ir.when(((a % b) != 0) & ((a < 0) != (b < 0))).then(q + 1).otherwise(q)
+
+
 _BINARY: dict[str, Callable[[ir.Expr, ir.Expr], ir.Expr]] = {
     "Add": lambda a, b: a + b,
     "Sub": lambda a, b: a - b,
     "Mul": lambda a, b: a * b,
-    "Div": lambda a, b: a / b,
-    "IntDiv": lambda a, b: a // b,
-    "Mod": lambda a, b: a % b,
+    "Div": lambda a, b: _nonzero(b, a / b),
+    "IntDiv": lambda a, b: _nonzero(b, _int_div(a, b)),
+    "Mod": lambda a, b: _nonzero(b, _remainder(a, b)),
     "EQ": lambda a, b: a == b,
     "NEQ": lambda a, b: a != b,
     "GT": lambda a, b: a > b,

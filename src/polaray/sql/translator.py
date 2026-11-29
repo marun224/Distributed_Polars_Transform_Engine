@@ -13,9 +13,14 @@ Supported
   window functions, ``IN``/``NOT IN``/``[NOT] EXISTS`` subqueries (→ semi/anti joins),
   uncorrelated scalar subqueries, time travel (``VERSION AS OF`` / ``TIMESTAMP AS OF``).
 * ``CREATE TABLE [IF NOT EXISTS] … [PARTITIONED BY (…)] [TBLPROPERTIES]``, ``CREATE [OR REPLACE]
-  TABLE … AS SELECT``, ``CREATE [OR REPLACE] TEMP VIEW``, ``INSERT INTO|OVERWRITE``, ``DELETE``,
-  ``UPDATE``, ``MERGE INTO``, ``DROP TABLE|VIEW``, ``DESCRIBE``, ``SHOW TABLES|NAMESPACES``,
-  ``USE``, ``EXPLAIN [ANALYZE]``.
+  TABLE … AS SELECT``, ``CREATE [OR REPLACE] TEMP VIEW``, ``INSERT INTO|OVERWRITE [PARTITION
+  (…)]``, ``DELETE``, ``UPDATE`` (``IN (subquery)`` allowed in their predicates), ``MERGE INTO``,
+  ``DROP TABLE|VIEW``, ``DESCRIBE``, ``SHOW TABLES|NAMESPACES``, ``USE``, ``EXPLAIN [ANALYZE]``.
+
+Spark (non-ANSI) semantics are followed where Polars differs: ``%``/``DIV`` truncate, division by
+zero is NULL, ``ROUND`` is HALF_UP, counts/ranks are BIGINT, ``NOT IN`` with NULLs, LIKE escapes,
+scalar subqueries (no rows → NULL, several → error), and windows with ``ORDER BY`` default to the
+``RANGE … CURRENT ROW`` frame (peers share a value).
 """
 
 from __future__ import annotations
@@ -341,10 +346,8 @@ class SqlTranslator:
 
         def scalar(sub: exp.Expression) -> ir.Expr:
             q = self.query(sub.this if isinstance(sub, exp.Subquery) else sub, ctes)
-            if len(q.columns) != 1:
-                raise PlanningError("a scalar subquery must return exactly one column")
             name = self._fresh("__sq")
-            pending.append((name, q.select(ir.col(q.columns[0]).alias(name))))
+            pending.append((name, _scalar_frame(q, name)))
             return ir.col(name)
 
         def flush(f: DistFrame) -> DistFrame:
@@ -399,7 +402,9 @@ class SqlTranslator:
             et = ExprTranslator(scope, agg=agg, scalar_subquery=scalar)
             keys = [self._group_key(g, items, et) for g in (group.expressions if group else [])]
             item_irs = [_item_expr(i, et) for i in items]
-            having_ir = et(having.this) if having is not None else None
+            et.aliases = {i.name.lower(): x for i, x in zip(items, item_irs, strict=True)}
+            having_ir = et(having.this) if having is not None else None  # may use aliases
+            et.aliases = {}
             order_specs = self._order_specs(order, items, et) if order is not None else []
             keymap = {k.key(): f"__g{i}" for i, k in enumerate(keys)}
             rewrite = _rewriter(keymap)
@@ -409,6 +414,7 @@ class SqlTranslator:
                 (rewrite(e) if isinstance(e, ir.Expr) else e, d, n) for e, d, n in order_specs
             ]
             frame = flush(frame)
+            prelude = [{k: rewrite(v) for k, v in stage.items()} for stage in et.prelude]
             named_keys = {f"__g{i}": k for i, k in enumerate(keys)}
             if agg.aggs:
                 frame = (
@@ -427,6 +433,9 @@ class SqlTranslator:
             item_irs = [_item_expr(i, et) for i in items]
             order_specs = self._order_specs(order, items, et) if order is not None else []
             frame = flush(frame)
+            prelude = et.prelude
+        for stage in prelude:  # helper columns of RANGE-frame windows (see _range_window)
+            frame = frame.with_columns(**stage)
 
         names = [i.name for i in items]
         dupes = {n for n in names if names.count(n) > 1}
@@ -549,12 +558,24 @@ class SqlTranslator:
             if len(sub.columns) != 1:
                 raise PlanningError("IN (subquery) must return exactly one column")
             key = ExprTranslator(scope)(inner.this)
-            if negated:  # NOT IN: NULL keys never qualify
-                return frame.filter(key.is_not_null()).join(
-                    sub.filter(ir.col(sub.columns[0]).is_not_null()),
-                    left_on=key, right_on=sub.columns[0], how="anti",
-                )  # fmt: skip
-            return frame.join(sub, left_on=key, right_on=sub.columns[0], how="semi")
+            sc = sub.columns[0]
+            if negated:
+                # x NOT IN (s) is TRUE only if s is empty, or x is not NULL, s has no NULL and
+                # x is not in s; otherwise FALSE or NULL (row dropped).
+                from polaray.api.functions import len as count_rows
+
+                n, nulls = self._fresh("__nin_n"), self._fresh("__nin_nulls")
+                stats = sub.select(
+                    count_rows().cast(pl.Int64).alias(n),
+                    ir.col(sc).is_null().cast(pl.Int64).sum().alias(nulls),
+                )
+                cols = list(frame.columns)
+                ok = (ir.col(n) == 0) | (key.is_not_null() & (ir.col(nulls) == 0))
+                kept = frame.join(stats, how="cross").filter(ok).select(*cols)
+                return kept.join(
+                    sub.filter(ir.col(sc).is_not_null()), left_on=key, right_on=sc, how="anti"
+                )
+            return frame.join(sub, left_on=key, right_on=sc, how="semi")
         if isinstance(inner, exp.Exists):
             return self._exists(inner.this, frame, scope, ctes, anti=negated)
         return None
@@ -678,6 +699,8 @@ class SqlTranslator:
             self.s.drop_table(ident)
             exists = False
         if node.expression is not None:  # CTAS
+            if isinstance(node.this, exp.Schema) and node.this.expressions:
+                raise PlanningError("CREATE TABLE … AS SELECT takes no column list")
             frame = self.query(node.expression, {})
             return frame.write_iceberg(
                 ident, mode="error_if_exists", partition_by=partition_by or None,
@@ -717,8 +740,18 @@ class SqlTranslator:
             elif isinstance(p, exp.PartitionedByProperty):
                 for f in p.this.expressions:
                     partition_by.append(self._partition_field(f, ddl))
-            elif isinstance(p, exp.Property):
+            elif isinstance(p, exp.SchemaCommentProperty):
+                properties["comment"] = str(literal_value(p.this))
+            elif isinstance(p, (exp.TemporaryProperty, exp.ExternalProperty)):
+                raise PlanningError(f"CREATE {p.sql(dialect=DIALECT)} TABLE is not supported")
+            elif isinstance(p, exp.LocationProperty):
+                raise PlanningError(
+                    "LOCATION is not supported: tables are created in the catalog's warehouse"
+                )
+            elif type(p) is exp.Property:  # TBLPROPERTIES ('k' = 'v')
                 properties[str(literal_value(p.this))] = str(literal_value(p.args["value"]))
+            else:
+                raise PlanningError(f"unsupported table option: {p.sql(dialect=DIALECT)}")
         return partition_by, properties
 
     def _partition_field(self, f: exp.Expression, ddl: Any) -> Any:
@@ -743,25 +776,78 @@ class SqlTranslator:
         raise PlanningError(f"unsupported partition transform: {f.sql(dialect=DIALECT)}")
 
     def _insert(self, node: exp.Insert) -> Any:
+        """``INSERT INTO|OVERWRITE t [PARTITION (…)] [(cols)] <query>``.
+
+        Columns are matched by position (table order, or the column list). ``PARTITION
+        (c = v)`` fixes ``c`` for every row and is left out of the query's columns;
+        ``OVERWRITE`` then replaces only rows with ``c = v``. With only dynamic partition
+        columns (``PARTITION (c)``) the partitions present in the new data are replaced; with
+        no PARTITION clause the whole table is replaced.
+        """
         target = node.this
+        table = target.this if isinstance(target, exp.Schema) else target
         cols = [i.name for i in target.expressions] if isinstance(target, exp.Schema) else None
-        ident = self._ident(target)
+        handle = self.s.iceberg_table(self._ident(target))
+        table_cols = list(handle.schema.names())
+
+        def table_col(name: str) -> str:
+            hits = [c for c in table_cols if c.lower() == name.lower()]
+            if not hits:
+                raise ir.ColumnNotFoundError(name, table_cols)
+            return hits[0]
+
+        static: dict[str, Any] = {}
+        dynamic: list[str] = []
+        partition = table.args.get("partition") if isinstance(table, exp.Table) else None
+        for e in partition.expressions if partition is not None else []:
+            if isinstance(e, exp.EQ) and isinstance(e.this, exp.Column):
+                static[table_col(e.this.name)] = literal_value(e.expression)
+            elif isinstance(e, exp.Column):
+                dynamic.append(table_col(e.name))
+            else:
+                raise PlanningError(f"unsupported PARTITION entry: {e.sql(dialect=DIALECT)}")
+        if cols is not None:
+            targets = [table_col(c) for c in cols]
+            if clash := [c for c in targets if c in static]:
+                raise PlanningError(f"column(s) {clash} are set by the PARTITION clause")
+        else:
+            targets = [c for c in table_cols if c not in static]
         src = self.query(node.expression, {})
-        handle = self.s.iceberg_table(ident)
-        table_cols = handle.schema.names()
-        targets = cols or table_cols
         if len(src.columns) != len(targets):
             raise PlanningError(
                 f"INSERT provides {len(src.columns)} column(s) but {len(targets)} are expected"
             )
-        renamed = src.select(
-            *[ir.col(s).alias(t) for s, t in zip(src.columns, targets, strict=True)]
+        frame = src.select(
+            *[ir.col(s).alias(t) for s, t in zip(src.columns, targets, strict=True)],
+            *[ir.lit(v).alias(c) for c, v in static.items()],
         )
-        return handle.overwrite(renamed) if node.args.get("overwrite") else handle.append(renamed)
+        if not node.args.get("overwrite"):
+            return handle.append(frame)
+        if static:
+            where: ir.Expr | None = None
+            for c, v in static.items():
+                cond = ir.col(c).is_null() if v is None else ir.col(c) == v
+                where = cond if where is None else where & cond
+            return handle.overwrite(frame, where=where)
+        if dynamic:
+            return handle.overwrite_partitions(frame)
+        return handle.overwrite(frame)
 
     def _table_scope(self, table: exp.Table, handle: Any, prefix: str = "") -> Scope:
         alias = table.alias or table.name
         return Scope([Source(alias, list(handle.schema.names()), prefix=prefix)])
+
+    def _dml_translator(self, scope: Scope) -> ExprTranslator:
+        """Expressions for DELETE/UPDATE predicates: ``IN (subquery)`` is evaluated up front
+        (uncorrelated) and becomes a value list the copy-on-write planner can use."""
+
+        def materialize(query: exp.Expression) -> list[Any]:
+            q = self.query(query.this if isinstance(query, exp.Subquery) else query, {})
+            if len(q.columns) != 1:
+                raise PlanningError("IN (subquery) must return exactly one column")
+            return q.unique().collect()[q.columns[0]].to_list()
+
+        return ExprTranslator(scope, in_subquery=materialize)
 
     def _delete(self, node: exp.Delete) -> Any:
         handle = self.s.iceberg_table(self._ident(node.this))
@@ -769,12 +855,12 @@ class SqlTranslator:
         if where is None:
             empty = self.s.from_polars(pl.DataFrame(schema=handle.schema))
             return handle.overwrite(empty)
-        return handle.delete(ExprTranslator(self._table_scope(node.this, handle))(where.this))
+        return handle.delete(self._dml_translator(self._table_scope(node.this, handle))(where.this))
 
     def _update(self, node: exp.Update) -> Any:
         handle = self.s.iceberg_table(self._ident(node.this))
         scope = self._table_scope(node.this, handle)
-        et = ExprTranslator(scope)
+        et = self._dml_translator(scope)
         assignments: dict[str, ir.Expr] = {}
         for a in node.expressions:
             if not isinstance(a, exp.EQ) or not isinstance(a.this, exp.Column):
@@ -918,6 +1004,25 @@ class SqlTranslator:
 
 
 # ======================================================================= helpers
+def _scalar_frame(q: DistFrame, name: str) -> DistFrame:
+    """One row holding a scalar subquery's value: NULL when it returns no rows, an execution
+    error when it returns more than one (as Spark)."""
+    from polaray.api.functions import len as count_rows
+
+    if len(q.columns) != 1:
+        raise PlanningError("a scalar subquery must return exactly one column")
+    n = f"{name}_n"
+    one = q.select(ir.col(q.columns[0]).first().alias(name), count_rows().alias(n))
+    # the strict cast of the message fails at run time only when the subquery has > 1 row
+    guard = (
+        ir.when(ir.col(n) > 1)
+        .then(ir.lit("scalar subquery returned more than one row"))
+        .otherwise(ir.lit("0"))
+        .cast(pl.Int8, strict=True)
+    )
+    return one.filter(guard == 0).select(name)
+
+
 def _item_expr(item: _Item, et: ExprTranslator) -> ir.Expr:
     if item.expr is not None:
         return item.expr
@@ -931,7 +1036,7 @@ def _rewriter(keymap: dict[tuple[Any, ...], str]) -> Any:
         if k in keymap:
             return ir.col(keymap[k])
         if isinstance(e, ir.Column):
-            if e.name.startswith(("__a", "__sq")):
+            if e.name.startswith(("__a", "__sq", "__w")):
                 return e
             raise PlanningError(
                 f"column {e.name.split('.', 1)[-1]!r} must appear in GROUP BY or be aggregated"
@@ -956,25 +1061,27 @@ def _time_travel(table: exp.Table) -> dict[str, Any]:
 
 
 def _split_statements(sql: str) -> list[str]:
-    """Split on top-level semicolons (outside quotes)."""
+    """Split on top-level semicolons using sqlglot's tokenizer (so quotes, escapes and
+    comments are handled); each statement's text excludes surrounding comments."""
+    from sqlglot.dialects.dialect import Dialect
+    from sqlglot.tokens import TokenType
+
+    try:
+        tokens = Dialect.get_or_raise(DIALECT).tokenize(sql)
+    except sqlglot.errors.TokenError as e:
+        raise PlanningError(f"SQL parse error: {e}") from None
     parts: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
-    for ch in sql:
-        if quote:
-            buf.append(ch)
-            if ch == quote:
-                quote = None
+    start: int | None = None
+    end = 0
+    for tok in tokens:
+        if tok.token_type == TokenType.SEMICOLON:
+            if start is not None:
+                parts.append(sql[start : end + 1])
+            start = None
             continue
-        if ch in ("'", '"', "`"):
-            quote = ch
-            buf.append(ch)
-        elif ch == ";":
-            if "".join(buf).strip():
-                parts.append("".join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-    if "".join(buf).strip():
-        parts.append("".join(buf))
+        if start is None:
+            start = tok.start
+        end = tok.end
+    if start is not None:
+        parts.append(sql[start : end + 1])
     return parts

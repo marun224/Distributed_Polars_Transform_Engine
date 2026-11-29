@@ -3,7 +3,7 @@
 Distributed ETL engine: **Polars** for compute, **Ray** for distributed execution, **Apache Iceberg**
 (REST catalog + S3/MinIO) for storage, **KubeRay** for deployment.
 
-> Pre-alpha. See [plan.md](plan.md) for the design and phases, and [TRACKER.md](TRACKER.md) for progress.
+> Pre-alpha. See [plan.md](docs/plan.md) for the design and phases, and [TRACKER.md](docs/TRACKER.md) for progress.
 
 ## Development setup (Windows / PowerShell)
 
@@ -18,7 +18,7 @@ uv run python scripts/smoke_connectivity.py
 ```
 
 All commands run inside the project virtual environment. A log of every command executed is kept in
-[COMMANDS.md](COMMANDS.md).
+[COMMANDS.md](docs/COMMANDS.md).
 
 ## License
 

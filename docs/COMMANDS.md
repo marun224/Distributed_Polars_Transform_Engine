@@ -182,6 +182,25 @@ Python/package/test commands run inside the project venv (`.\.venv\Scripts\Activ
 | 124 | `python -m pytest tests -q -p no:cacheprovider` (venv active) | Full suite incl. live integration — **716 passed** |
 | 125 | `git add -A` ; `git commit -F <message file>` (venv active) | Phase 6 commit |
 
+## 2026-11-29 — Phase 6 code review
+
+| # | Command | Purpose |
+|---|---------|---------|
+| 126 | `git diff 443b795 HEAD -- src/polaray/api src/polaray/plan src/polaray/session.py pyproject.toml` | Review Phase 6 changes outside `sql/` |
+| 127 | `.venv/Scripts/python.exe <scratchpad>/review_probe.py` ; `... review_probe2.py` (`PYTHONIOENCODING=utf-8`) | Probe Spark semantics (arithmetic, counts, NULLs, subqueries, windows, LIKE, INSERT PARTITION, CREATE options), before and after fixes |
+| 128 | `.venv/Scripts/python.exe -c "<sqlglot tokenizer / TRIM / ESCAPE AST probe>"` | Token positions for statement splitting; AST shapes |
+| 129 | `python <scratchpad>/patch_translator.py <repo>` ; `patch_insert.py` ; `patch_range.py` ; `patch_docs.py` | Apply review fixes (scripted multi-hunk edits) |
+| 130 | `.venv/Scripts/python.exe -c "<nested window probe>"` | Polars evaluates nested windows per outer group → hoist RANGE-frame helper columns |
+| 131 | `python -m pytest tests/unit/test_sql_semantics.py -q -p no:cacheprovider` (venv active) | New semantics tests (first run exposed a NULL-ordering bug in the test's own reference) — **75 passed** |
+| 132 | `python -m pytest tests/unit/test_sql_statements.py -q -p no:cacheprovider` (×2) ; `python -c "import pyiceberg_core"` (×5) | Blocked: Smart App Control rejects `pyiceberg_core_rust.pyd` on every load |
+| 133 | `Get-WinEvent -LogName Microsoft-Windows-CodeIntegrity/Operational` | Confirm the blocks (events 3033/3077/3118) for `pyiceberg_core_rust.pyd` and `raylet.exe` |
+| 134 | `python -m ruff format/check src tests scripts` ; `python -m ty check src tests scripts` | Clean |
+| 135 | `python -m pytest tests/unit -q -p no:cacheprovider --deselect tests/unit/test_sql_statements.py --deselect tests/unit/test_writes.py` | 372 passed; the 23 failures/errors all come from the blocked module (partitioned fixture writes) |
+| 136 | `python -m pytest tests/distributed/test_sql_ray.py -q -p no:cacheprovider` (×2) | Blocked: `raylet.exe` rejected (WinError 4551) |
+| 137 | `python -m pytest tests/integration/test_sql_live.py::test_sql_matches_api_with_pushdowns tests/integration/test_sql_live.py::test_sql_window_and_join_on_taxi tests/integration/test_api_nyc.py tests/integration/test_scan_nyc.py tests/integration/test_connectivity.py -q` | Live read tests on the REST catalog — **16 passed** |
+| 138 | `python <scratchpad>/unpartitioned_dml.py` (venv active) | Reviewed INSERT PARTITION / DML IN-subquery / COMMENT paths on an unpartitioned table — passed |
+| 139 | `git add -A` ; `git commit -F <message file>` (venv active) | Commit review fixes + docs/ move (user asked to commit before the blocked tests could be re-run) |
+
 ### Re-run checks
 ```powershell
 .\.venv\Scripts\Activate.ps1

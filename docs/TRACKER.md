@@ -124,6 +124,18 @@ Last updated: 2026-11-28 (Phase 5 complete)
 - [x] Spark type semantics: `TIMESTAMP` = zoned (Iceberg `timestamptz`), `TIMESTAMP_NTZ` = naive
 - [x] Tests: **716 passing** (full suite incl. live) — 104-query corpus vs Polars SQL / Polars refs + API/error tests; 21 statement tests on a hermetic catalog; corpus + SQL DML on Ray under default and forced-shuffle planning (207); live SQL vs DataFrame API on the taxi table, SQL write lifecycle in `polaray_test`, SQL on Ray
 - [x] `scripts/phase6_demo.py` — live on Ray: analytics with EXPLAIN pushdowns, CTE+windows, temp view from the API, CTAS (192 files), CoW DELETE/UPDATE/MERGE, time travel, SHOW, DROP PURGE
+- [x] **Review (2026-11-29)** — probed Spark semantics with targeted queries; fixed:
+  - **data loss**: `INSERT OVERWRITE t PARTITION (c = v) …` ignored the clause and replaced the whole table → static values fill `c` and only `c = v` rows are replaced; `PARTITION (c)` → dynamic partition overwrite; `INSERT INTO … PARTITION (c = v)` fills `c`
+  - `COUNT(*)`/`COUNT`/`COUNT(DISTINCT)`/`COUNT_IF`/`RANK`/`DENSE_RANK` were `UInt32` and wrapped below zero (`COUNT(*) - 1000` → 4294966300) → BIGINT
+  - `%` and `DIV` floored (Polars) instead of truncating; `/`, `%`, `DIV` by zero gave inf instead of NULL; `ROUND` was half-to-even instead of HALF_UP
+  - `NOT IN (…, NULL)` / `NOT IN (subquery with a NULL)` returned rows (must return none); `x NOT IN (empty subquery)` keeps every row
+  - scalar subquery with no rows dropped every outer row; with several rows it multiplied them → NULL / execution error
+  - windows with `ORDER BY` used a ROWS frame; Spark's default is `RANGE … CURRENT ROW` where ties share a value → helper columns computed in stages (Polars evaluates nested windows per outer group); `SUM(1) OVER (…)` gave 1; running SUM/MIN/MAX went NULL at NULL rows; Spark null ordering (ASC nulls first, DESC nulls last, explicit NULLS FIRST/LAST); `RANGE n PRECEDING` now rejected instead of silently computed as ROWS
+  - `LTRIM`/`RTRIM` trimmed both sides; `TRIM(LEADING|TRAILING c FROM s)`; `SUBSTRING` negative start; LIKE `\_` / `\%` escapes and `ESCAPE 'c'`; `||` was unsupported
+  - `HAVING` on select aliases; DELETE/UPDATE with `IN (subquery)` (materialized); `CREATE TABLE … COMMENT` (was a crash); `LOCATION` and CTAS with a column list rejected clearly
+  - statement splitting via the sqlglot tokenizer (quotes inside comments, leading comments before SHOW/EXPLAIN)
+  - tests: `tests/unit/test_sql_semantics.py` (75, incl. a brute-force reference for ROWS/RANGE frames over random data with ties and NULLs) and 5 more statement tests
+  - verified: ruff/ty clean; the 372 unit tests that need no partitioned Iceberg writes pass (corpus + semantics); live read tests (16) pass; reviewed DML paths checked on an unpartitioned table. **Not re-run yet**: partitioned-write tests (`test_sql_statements`, `test_writes`, `test_scan_local`, `test_session_iceberg`), Ray tests, live write tests — Windows Smart App Control started blocking `pyiceberg_core_rust.pyd` and `raylet.exe` at ~10:40
 - [-] `QUALIFY`, `LATERAL VIEW`/`explode`, `PIVOT`, `GROUPING SETS/ROLLUP/CUBE`, correlated scalar subqueries, non-equi join conditions beyond inner filters — not needed for core ETL yet
 - [-] `WHEN NOT MATCHED BY SOURCE` in MERGE; multiple `WHEN MATCHED THEN UPDATE` clauses
 - [-] Persistent (catalog) views — temp views only

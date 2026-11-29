@@ -45,7 +45,7 @@ def _ns(namespace: str, method: str, *names: str) -> Builder:
 FUNCTIONS: dict[str, FunctionSpec] = {
     # ---------------------------------------------------------------- math / general scalar
     "abs": FunctionSpec(_m("abs")),
-    "round": FunctionSpec(_m("round", "decimals")),
+    "round": FunctionSpec(_m("round", "decimals", "mode")),
     "floor": FunctionSpec(_m("floor")),
     "ceil": FunctionSpec(_m("ceil")),
     "sqrt": FunctionSpec(_m("sqrt")),
@@ -71,6 +71,12 @@ FUNCTIONS: dict[str, FunctionSpec] = {
     "str.len_chars": FunctionSpec(_ns("str", "len_chars"), sql_name="length"),
     "str.len_bytes": FunctionSpec(_ns("str", "len_bytes")),
     "str.strip_chars": FunctionSpec(_ns("str", "strip_chars", "characters"), sql_name="trim"),
+    "str.strip_chars_start": FunctionSpec(
+        _ns("str", "strip_chars_start", "characters"), sql_name="ltrim"
+    ),
+    "str.strip_chars_end": FunctionSpec(
+        _ns("str", "strip_chars_end", "characters"), sql_name="rtrim"
+    ),
     "str.slice": FunctionSpec(_ns("str", "slice", "offset", "length"), sql_name="substring"),
     "str.replace": FunctionSpec(_ns("str", "replace", "pattern", "value", "literal")),
     "str.replace_all": FunctionSpec(_ns("str", "replace_all", "pattern", "value", "literal")),
@@ -109,6 +115,7 @@ FUNCTIONS: dict[str, FunctionSpec] = {
     "cum_min": FunctionSpec(_m("cum_min", "reverse"), row_dependent=True),
     "cum_max": FunctionSpec(_m("cum_max", "reverse"), row_dependent=True),
     "cum_prod": FunctionSpec(_m("cum_prod", "reverse"), row_dependent=True),
+    "forward_fill": FunctionSpec(_m("forward_fill"), row_dependent=True),
     "rolling_sum": FunctionSpec(_m("rolling_sum", "window_size", "min_samples"), True),
     "rolling_mean": FunctionSpec(_m("rolling_mean", "window_size", "min_samples"), True),
     "rolling_min": FunctionSpec(_m("rolling_min", "window_size", "min_samples"), True),
